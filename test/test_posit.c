@@ -1,4 +1,4 @@
-/* Unit tests for posit16 add, sub, mul and div.
+/* Unit tests for posit16 add, sub, mul, div and float/double conversions.
 
    Each result is checked against a reference that is independent of
    posit.c: operands are decoded to double with a direct reading of the
@@ -18,8 +18,12 @@
    Because rounding to double is monotonic and v is exactly a double, the
    comparison of x against v is always decided correctly.
 
-   Usage: test_posit [random-pairs-per-op] [--exhaustive]  */
+   Conversions from float and double need no such argument: the input is
+   already an exact real, so the reference rounds it directly.
 
+   Usage: test_posit [random-cases] [--exhaustive]  */
+
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -381,6 +385,229 @@ static void test_all_pairs(void)
   }
 }
 
+/* ---------- Conversions to and from float and double ---------- */
+
+static uint32_t fbits(float f)
+{
+  uint32_t b;
+  memcpy(&b, &f, sizeof b);
+  return b;
+}
+
+static uint64_t dbits(double d)
+{
+  uint64_t b;
+  memcpy(&b, &d, sizeof b);
+  return b;
+}
+
+static float ffrom(uint32_t b)
+{
+  float f;
+  memcpy(&f, &b, sizeof f);
+  return f;
+}
+
+static double dfrom(uint64_t b)
+{
+  double d;
+  memcpy(&d, &b, sizeof d);
+  return d;
+}
+
+/* Section 6.5: infinities and NaNs give NaR, everything else rounds.  */
+static uint16_t ref_from_double(double x)
+{
+  return isfinite(x) ? ref_round(x) : POSIT16_NAR_BITS;
+}
+
+static void check_dtop(double x)
+{
+  uint16_t got = dtop16(x).v, want = ref_from_double(x);
+  checks++;
+  if (got != want) {
+    failures++;
+    if (failures <= MAX_REPORTED)
+      printf("  FAIL dtop16(%a [0x%016llX]) = 0x%04X, expected 0x%04X\n", x,
+             (unsigned long long)dbits(x), got, want);
+  }
+}
+
+static void check_ftop(float x)
+{
+  /* float -> double is exact, so the double reference applies.  */
+  uint16_t got = ftop16(x).v, want = ref_from_double((double)x);
+  checks++;
+  if (got != want) {
+    failures++;
+    if (failures <= MAX_REPORTED)
+      printf("  FAIL ftop16(%a [0x%08lX]) = 0x%04X, expected 0x%04X\n",
+             (double)x, (unsigned long)fbits(x), got, want);
+  }
+}
+
+static void expect_dtop(uint64_t xbits, uint16_t want)
+{
+  uint16_t got = dtop16(dfrom(xbits)).v;
+  checks++;
+  if (got != want) {
+    failures++;
+    printf("  FAIL dtop16(0x%016llX) = 0x%04X, expected 0x%04X\n",
+           (unsigned long long)xbits, got, want);
+  }
+}
+
+static void expect_ftop(uint32_t xbits, uint16_t want)
+{
+  uint16_t got = ftop16(ffrom(xbits)).v;
+  checks++;
+  if (got != want) {
+    failures++;
+    printf("  FAIL ftop16(0x%08lX) = 0x%04X, expected 0x%04X\n",
+           (unsigned long)xbits, got, want);
+  }
+}
+
+static void check_true(int ok, const char *what, uint16_t p)
+{
+  checks++;
+  if (!ok) {
+    failures++;
+    if (failures <= MAX_REPORTED)
+      printf("  FAIL %s for posit 0x%04X\n", what, p);
+  }
+}
+
+/* posit -> float/double for every posit, plus round trips.  */
+static void test_to_ieee(void)
+{
+  section("ptof16, ptod16 (all posits)");
+  for (uint32_t i = 0; i < 0x10000; i++) {
+    uint16_t p = (uint16_t)i;
+    posit16_t a = { .v = p };
+    float f = ptof16(a);
+    double d = ptod16(a);
+
+    if (p == POSIT16_NAR_BITS) {
+      check_true(fbits(f) == UINT32_C(0x7FC00000), "ptof16(NaR) bits", p);
+      check_true(dbits(d) == UINT64_C(0x7FF8000000000000), "ptod16(NaR) bits",
+                 p);
+    } else {
+      double want = (p & 0x8000) ? -pos_val[(uint16_t)(0u - p)] : pos_val[p];
+      check_true((double)f == want, "ptof16 value", p);
+      check_true(d == want, "ptod16 value", p);
+      if (p == POSIT16_ZERO_BITS) {
+        check_true(fbits(f) == 0, "ptof16(0) is +0.0", p);
+        check_true(dbits(d) == 0, "ptod16(0) is +0.0", p);
+      }
+    }
+    check_true(ftop16(f).v == p, "ftop16(ptof16(p)) == p", p);
+    check_true(dtop16(d).v == p, "dtop16(ptod16(p)) == p", p);
+  }
+}
+
+static void test_from_ieee_known(void)
+{
+  const uint16_t NAR = POSIT16_NAR_BITS, ZERO = POSIT16_ZERO_BITS,
+                 MAXP = POSIT16_MAXPOS_BITS, MINP = POSIT16_MINPOS_BITS;
+
+  section("ftop16, dtop16 known values");
+  expect_dtop(dbits(1.0), POSIT16_ONE_BITS);
+  expect_dtop(dbits(-1.0), 0xC000);
+  expect_dtop(UINT64_C(0x0000000000000000), ZERO);     /* +0 */
+  expect_dtop(UINT64_C(0x8000000000000000), ZERO);     /* -0 */
+  expect_dtop(UINT64_C(0x7FF0000000000000), NAR);      /* +inf */
+  expect_dtop(UINT64_C(0xFFF0000000000000), NAR);      /* -inf */
+  expect_dtop(UINT64_C(0x7FF8000000000000), NAR);      /* quiet NaN */
+  expect_dtop(UINT64_C(0xFFF8000000000000), NAR);      /* -quiet NaN */
+  expect_dtop(UINT64_C(0x7FF0000000000001), NAR);      /* signaling NaN */
+  expect_dtop(UINT64_C(0x7FFFFFFFFFFFFFFF), NAR);      /* NaN, max payload */
+  expect_dtop(dbits(DBL_MAX), MAXP);
+  expect_dtop(dbits(-DBL_MAX), 0x8001);                /* -maxPos */
+  expect_dtop(dbits(DBL_TRUE_MIN), MINP);              /* subnormal */
+  expect_dtop(dbits(-DBL_TRUE_MIN), 0xFFFF);           /* -minPos */
+  expect_dtop(dbits(DBL_MIN), MINP);
+  expect_dtop(dbits(0x1p56), MAXP);
+  expect_dtop(dbits(0x1p-56), MINP);
+  expect_dtop(dbits(0x1p-54), 0x0002);    /* tie, 0x0001 is odd: up */
+  expect_dtop(dbits(1.0 + 0x1p-12), 0x4000); /* tie, 0x4000 is even: down */
+  expect_dtop(dbits(1.0 + 3 * 0x1p-12), 0x4002); /* tie, 0x4001 odd: up */
+
+  expect_ftop(fbits(1.0f), POSIT16_ONE_BITS);
+  expect_ftop(UINT32_C(0x00000000), ZERO);             /* +0 */
+  expect_ftop(UINT32_C(0x80000000), ZERO);             /* -0 */
+  expect_ftop(UINT32_C(0x7F800000), NAR);              /* +inf */
+  expect_ftop(UINT32_C(0xFF800000), NAR);              /* -inf */
+  expect_ftop(UINT32_C(0x7FC00000), NAR);              /* quiet NaN */
+  expect_ftop(UINT32_C(0x7F800001), NAR);              /* signaling NaN */
+  expect_ftop(UINT32_C(0xFFFFFFFF), NAR);              /* -NaN */
+  expect_ftop(fbits(FLT_MAX), MAXP);
+  expect_ftop(fbits(-FLT_MAX), 0x8001);
+  expect_ftop(UINT32_C(0x00000001), MINP);             /* smallest subnormal */
+  expect_ftop(UINT32_C(0x807FFFFF), 0xFFFF);           /* -largest subnormal */
+  expect_ftop(fbits(0x1p-54f), 0x0002);
+}
+
+/* Values at and next to every rounding boundary: each posit, and each
+   midpoint between neighbours (the (n+1)-bit posit U1).  Midpoints have at
+   most 14 significant bits, so they are exact in float as well.  */
+static void test_from_ieee_boundaries(void)
+{
+  section("ftop16, dtop16 at every posit and midpoint");
+  for (uint32_t u = 1; u < 0x8000; u++) {
+    double pts[2];
+    int npts = 0;
+
+    pts[npts++] = pos_val[u];
+    if (u < 0x7FFF)
+      pts[npts++] = ref_value((u << 1) | 1, 17);
+
+    for (int i = 0; i < npts; i++) {
+      for (int sgn = -1; sgn <= 1; sgn += 2) {
+        double x = sgn * pts[i];
+        float f = (float)x;
+
+        check_dtop(x);
+        check_dtop(nextafter(x, 0.0));
+        check_dtop(nextafter(x, sgn * INFINITY));
+        check_ftop(f);
+        check_ftop(nextafterf(f, 0.0f));
+        check_ftop(nextafterf(f, sgn * INFINITY));
+      }
+    }
+  }
+}
+
+static void test_from_ieee_random(long n)
+{
+  printf("ftop16, dtop16 random (%ld each)\n", n);
+  for (long i = 0; i < n; i++) {
+    uint64_t r = rng_next();
+    /* Half fully random bit patterns, half with exponents near the posit16
+       range [-56, 56].  */
+    if (i & 1) {
+      check_dtop(dfrom(r));
+      check_ftop(ffrom((uint32_t)r));
+    } else {
+      uint64_t e = (uint64_t)(1023 - 64 + (int)((r >> 52) % 129));
+      uint64_t fe = (uint64_t)(127 - 64 + (int)((r >> 52) % 129));
+      uint64_t s = r >> 63;
+      check_dtop(dfrom((s << 63) | (e << 52) | (r & ((UINT64_C(1) << 52) - 1))));
+      check_ftop(ffrom((uint32_t)((s << 31) | (fe << 23) | (r & 0x7FFFFF))));
+    }
+  }
+}
+
+static void test_all_floats(void)
+{
+  long before = failures;
+  printf("all 2^32 floats: ftop16 ...");
+  fflush(stdout);
+  for (uint64_t b = 0; b <= UINT32_MAX; b++)
+    check_ftop(ffrom((uint32_t)b));
+  printf(" %s\n", failures == before ? "ok" : "FAILED");
+}
+
 int main(int argc, char **argv)
 {
   long nrandom = 1000000;
@@ -400,8 +627,14 @@ int main(int argc, char **argv)
   test_identities();
   test_one_exhaustive();
   test_random(nrandom);
-  if (exhaustive)
+  test_to_ieee();
+  test_from_ieee_known();
+  test_from_ieee_boundaries();
+  test_from_ieee_random(nrandom);
+  if (exhaustive) {
     test_all_pairs();
+    test_all_floats();
+  }
 
   if (failures) {
     printf("FAILED: %ld of %ld checks\n", failures, checks);

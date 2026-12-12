@@ -21,6 +21,8 @@ typedef struct {
 #define POSIT16_MAXPOS ((posit16_t) {.v = POSIT16_MAXPOS_BITS})
 #define POSIT16_MINPOS ((posit16_t) {.v = POSIT16_MINPOS_BITS})
 
+/* 5.4 Arithmetic functions of two posit value arguments. */
+
 posit16_t padd16(posit16_t a, posit16_t b);
 
 posit16_t psub16(posit16_t a, posit16_t b);
@@ -28,6 +30,32 @@ posit16_t psub16(posit16_t a, posit16_t b);
 posit16_t pmul16(posit16_t a, posit16_t b);
 
 posit16_t pdiv16(posit16_t a, posit16_t b);
+
+/* Conversions between posit16 and IEEE 754 float/double (Section 6.5).
+
+   float and double must be IEEE 754 binary32 and binary64; posit.c checks
+   this at compile time.  The conversions work on bit patterns, so they do
+   not depend on the floating-point environment (rounding mode,
+   flush-to-zero or denormals-are-zero) and raise no floating-point
+   exceptions.
+
+   ptof16, ptod16: every posit16 value is exactly representable as a float
+   and as a double, so these never round.  Zero gives +0.0.  NaR gives the
+   positive quiet NaN with an all-zero payload (0x7FC00000 and
+   0x7FF8000000000000).
+
+   ftop16, dtop16: +0.0 and -0.0 give zero.  Infinities and every NaN
+   (quiet or signaling, any sign or payload) give NaR.  Other values are
+   rounded per Section 4.1.  Values beyond maxPos saturate to +-maxPos and
+   nonzero values below minPos (including all subnormals) to +-minPos;
+   they never become NaR or zero.  */
+float ptof16(posit16_t a);
+
+double ptod16(posit16_t a);
+
+posit16_t ftop16(float x);
+
+posit16_t dtop16(double x);
 
 
 #endif

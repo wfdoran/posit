@@ -18,13 +18,20 @@ This is an early, partial implementation. Implemented so far:
 | `psub16(a, b)` | `subtraction` | correctly rounded |
 | `pmul16(a, b)` | `multiplication` | correctly rounded |
 | `pdiv16(a, b)` | `division` | correctly rounded; `x / 0` is NaR |
+| `ptof16(a)` | conversion to `float` (§6.5) | exact |
+| `ptod16(a)` | conversion to `double` (§6.5) | exact |
+| `ftop16(x)` | conversion from `float` (§6.5) | correctly rounded |
+| `dtop16(x)` | conversion from `double` (§6.5) | correctly rounded |
 
 The rest of the 2022 standard is still to come: comparisons, negate, abs,
 sign, rounding to integers, next and prior, the elementary functions, quire
-operations, and conversions to and from integers, IEEE floats and other posit
-precisions. The library is **not yet posit compliant**.
+operations, and conversions to and from integers and other posit precisions.
+The library is **not yet posit compliant**. Planned work outside the standard
+is listed in [TODO.md](TODO.md).
 
-Deviations from the 2022 standard in the implemented functions: none.
+Deviations from the 2022 standard in the implemented functions: none. The
+choices the standard leaves open are listed under
+[Float and double conversions](#float-and-double-conversions).
 
 ## posit16 format
 
@@ -61,12 +68,47 @@ comes in two forms:
 - The matching `*_BITS` constants are integer constant expressions, for
   static initializers, `switch` labels and comparisons with `.v`.
 
+## Float and double conversions
+
+Section 6.5 of the standard covers conversions between posits and IEEE 754
+floats. For posit16 these are well defined. The standard leaves a few details
+open, and this library settles them as follows.
+
+- **Exactness.** Every posit16 value (at most 12 significant bits, scale
+  within ±56) is exactly representable as a `float` and as a `double`. So
+  `ptof16` and `ptod16` never round, and the standard's "per the float
+  rounding mode in use" never applies. Wider posit formats will need a
+  decision here; posit32 has up to 28 significant bits, which do not fit in a
+  `float`.
+- **Which NaN.** The standard says NaR converts to "quiet NaN" but not which
+  one. This library returns the positive quiet NaN with an all-zero payload
+  (`0x7FC00000` for float, `0x7FF8000000000000` for double).
+- **Floating-point environment.** The conversions work directly on bit
+  patterns, so the result does not depend on the current rounding mode or on
+  flush-to-zero or denormals-are-zero settings. They raise no floating-point
+  exceptions, not even for a signaling NaN input. The standard leaves error
+  reporting to the implementation (Section 1.3).
+- **IEEE 754 is required.** `float` and `double` must be binary32 and
+  binary64. `posit.c` checks this with `_Static_assert` and will not compile
+  otherwise.
+- **Out-of-range values** follow Section 4.1, which can be surprising:
+  `dtop16(1e300)` is maxPos and `dtop16(1e-300)` is minPos. Only infinities
+  and NaNs give NaR, and only ±0.0 gives zero. All float and double
+  subnormals are below minPos, so they become ±minPos.
+- **Other float types.** Section 6.5 covers "the IEEE Std 754 float formats
+  supported in the computing environment". This library reads that as the
+  standard binary formats C provides, `float` and `double`. On x86-64,
+  `long double` is the 80-bit x87 format. IEEE 754 allows it as an extended
+  format, but it is not one of the standard binary formats, so it is treated
+  as optional here (see [TODO.md](TODO.md)). `_Float16` and `__float128` are
+  compiler extensions in C11 and are not covered.
+
 ## Building and testing
 
 ```sh
 make                  # builds libposit.a
 make test             # runs the unit tests (a few seconds)
-make test-exhaustive  # checks all 2^32 operand pairs for each operation (slow)
+make test-exhaustive  # all 2^32 operand pairs per operation and all 2^32 floats (slow)
 make clean
 ```
 
@@ -78,9 +120,14 @@ with the standard's Section 4.1 algorithm. It covers:
 - every pair drawn from a set of edge-case values;
 - identities over all 65,536 posits;
 - one operand fixed with the other run exhaustively;
-- 1,000,000 random pairs per operation.
+- 1,000,000 random pairs per operation;
+- posit to float and double for all 65,536 posits, including the exact NaN
+  and +0.0 bit patterns and round trips;
+- float and double to posit at, and one ulp either side of, every posit and
+  every rounding midpoint, plus infinities, NaNs, signed zeros, subnormals and
+  1,000,000 random inputs.
 
-`test/test_posit N` runs `N` random pairs per operation instead.
+`test/test_posit N` uses `N` random cases instead of 1,000,000.
 
 ## Implementation notes
 
@@ -90,7 +137,8 @@ keeping a sticky bit for any discarded nonzero bits. The result is rounded
 exactly once. Rounding works on the infinitely precise posit bit string:
 round to nearest, ties to the encoding whose last bit is 0, with
 saturation at minPos and maxPos. This is equivalent to the standard's
-algorithm. No floating point is used in the library.
+algorithm. The library does no floating-point arithmetic; the float and
+double conversions work on bit patterns.
 
 ## References
 

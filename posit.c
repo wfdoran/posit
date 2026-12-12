@@ -11,6 +11,17 @@
 
 #include "posit.h"
 
+#include <float.h>
+#include <string.h>
+
+/* The float/double conversions read and write IEEE 754 bit patterns.  */
+_Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128
+                   && FLT_MIN_EXP == -125 && sizeof(float) == 4,
+               "float must be IEEE 754 binary32");
+_Static_assert(DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024
+                   && DBL_MIN_EXP == -1021 && sizeof(double) == 8,
+               "double must be IEEE 754 binary64");
+
 /* Decoded nonzero, non-NaR posit16.  The value is
    (-1)^sign * 2^scale * sig / 2^31, with the hidden bit at bit 31,
    so 2^31 <= sig < 2^32.  */
@@ -266,5 +277,120 @@ posit16_t pdiv16(posit16_t a, posit16_t b)
     scale--;
   }
   c.v = encode16(ua.sign ^ ub.sign, scale, sig, (num % ub.sig) != 0);
+  return c;
+}
+
+/* ---------- Conversions to and from IEEE 754 float and double ---------- */
+
+#define FLOAT_QNAN_BITS UINT32_C(0x7FC00000)
+#define DOUBLE_QNAN_BITS UINT64_C(0x7FF8000000000000)
+
+/* posit16 has at most 11 fraction bits and scales in [-56, 56], well inside
+   the normal range of both float (8 bits of exponent) and double, so these
+   conversions are exact.  */
+float ptof16(posit16_t a)
+{
+  uint32_t bits;
+  float f;
+
+  if (a.v == POSIT16_NAR_BITS) {
+    bits = FLOAT_QNAN_BITS;
+  } else if (a.v == POSIT16_ZERO_BITS) {
+    bits = 0;
+  } else {
+    unpacked16 u = decode16(a.v);
+    /* Fraction bits 30..20 of sig go to float bits 22..12; the bits shifted
+       out are zero.  */
+    bits = ((uint32_t)u.sign << 31) | ((uint32_t)(u.scale + 127) << 23)
+           | ((u.sig & UINT32_C(0x7FFFFFFF)) >> 8);
+  }
+  memcpy(&f, &bits, sizeof f);
+  return f;
+}
+
+double ptod16(posit16_t a)
+{
+  uint64_t bits;
+  double d;
+
+  if (a.v == POSIT16_NAR_BITS) {
+    bits = DOUBLE_QNAN_BITS;
+  } else if (a.v == POSIT16_ZERO_BITS) {
+    bits = 0;
+  } else {
+    unpacked16 u = decode16(a.v);
+    bits = ((uint64_t)u.sign << 63) | ((uint64_t)(u.scale + 1023) << 52)
+           | ((uint64_t)(u.sig & UINT32_C(0x7FFFFFFF)) << 21);
+  }
+  memcpy(&d, &bits, sizeof d);
+  return d;
+}
+
+posit16_t ftop16(float x)
+{
+  posit16_t c;
+  uint32_t bits, mant;
+  int sign, bexp, scale;
+  uint64_t sig;
+
+  memcpy(&bits, &x, sizeof bits);
+  sign = (int)(bits >> 31);
+  bexp = (int)((bits >> 23) & 0xFF);
+  mant = bits & UINT32_C(0x7FFFFF);
+
+  if (bexp == 0xFF) { /* infinity or NaN */
+    c.v = POSIT16_NAR_BITS;
+    return c;
+  }
+  if (bexp == 0) {
+    int top;
+
+    if (mant == 0) { /* +0 or -0 */
+      c.v = POSIT16_ZERO_BITS;
+      return c;
+    }
+    /* Subnormal: mant * 2^-149.  */
+    top = 31 - clz32(mant);
+    scale = top - 149;
+    sig = (uint64_t)mant << (62 - top);
+  } else {
+    scale = bexp - 127;
+    sig = (uint64_t)(mant | UINT32_C(0x800000)) << 39;
+  }
+  c.v = encode16(sign, scale, sig, 0);
+  return c;
+}
+
+posit16_t dtop16(double x)
+{
+  posit16_t c;
+  uint64_t bits, mant, sig;
+  int sign, bexp, scale;
+
+  memcpy(&bits, &x, sizeof bits);
+  sign = (int)(bits >> 63);
+  bexp = (int)((bits >> 52) & 0x7FF);
+  mant = bits & ((UINT64_C(1) << 52) - 1);
+
+  if (bexp == 0x7FF) { /* infinity or NaN */
+    c.v = POSIT16_NAR_BITS;
+    return c;
+  }
+  if (bexp == 0) {
+    int top;
+
+    if (mant == 0) { /* +0 or -0 */
+      c.v = POSIT16_ZERO_BITS;
+      return c;
+    }
+    /* Subnormal: mant * 2^-1074.  */
+    top = 63 - clz64(mant);
+    scale = top - 1074;
+    sig = mant << (62 - top);
+  } else {
+    scale = bexp - 1023;
+    sig = (mant | (UINT64_C(1) << 52)) << 10;
+  }
+  c.v = encode16(sign, scale, sig, 0);
   return c;
 }
