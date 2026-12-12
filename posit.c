@@ -258,6 +258,48 @@ posit16_t pprior16(posit16_t x)
   return c;
 }
 
+/* ---------- 5.3 Comparison functions of two posit value arguments ---------- */
+
+/* Posits compare as their representations read as 2's complement integers.
+   NaR, the most negative integer, is below every real posit and equal to
+   itself.  Flipping the sign bit maps 2's complement order onto unsigned
+   order, which avoids the implementation-defined conversion of values
+   >= 0x8000 to int16_t.  */
+static unsigned order_key16(posit16_t x)
+{
+  return (unsigned)(x.v ^ 0x8000u);
+}
+
+bool pcmpeq16(posit16_t a, posit16_t b)
+{
+  return a.v == b.v;
+}
+
+bool pcmpneq16(posit16_t a, posit16_t b)
+{
+  return a.v != b.v;
+}
+
+bool pcmpgt16(posit16_t a, posit16_t b)
+{
+  return order_key16(a) > order_key16(b);
+}
+
+bool pcmpge16(posit16_t a, posit16_t b)
+{
+  return order_key16(a) >= order_key16(b);
+}
+
+bool pcmplt16(posit16_t a, posit16_t b)
+{
+  return order_key16(a) < order_key16(b);
+}
+
+bool pcmple16(posit16_t a, posit16_t b)
+{
+  return order_key16(a) <= order_key16(b);
+}
+
 /* ---------- 5.4 Arithmetic functions of two posit value arguments ---------- */
 
 static uint16_t add_bits16(uint16_t a, uint16_t b)

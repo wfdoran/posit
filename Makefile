@@ -22,8 +22,8 @@ $(TEST_BIN): test/test_posit.c $(LIB) posit.h
 test: $(TEST_BIN)
 	./$(TEST_BIN)
 
-# Checks every one of the 2^32 operand pairs for all four operations.
-# Takes a long time (tens of minutes).
+# Checks all 2^32 operand pairs for each arithmetic operation and for the
+# comparisons, and all 2^32 floats.  Takes a long time (tens of minutes).
 test-exhaustive: $(TEST_BIN)
 	./$(TEST_BIN) 0 --exhaustive
 

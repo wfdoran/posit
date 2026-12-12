@@ -22,6 +22,12 @@ This is an early, partial implementation. Implemented so far:
 | `pfloor16(x)` | `floor` | |
 | `pnext16(x)` | `next` | wraps: `next(maxPos)` is NaR, `next(NaR)` is -maxPos |
 | `pprior16(x)` | `prior` | wraps: `prior(-maxPos)` is NaR, `prior(NaR)` is maxPos |
+| `pcmpeq16(a, b)` | `compareEqual` | `NaR == NaR` is true |
+| `pcmpneq16(a, b)` | `compareNotEqual` | |
+| `pcmpgt16(a, b)` | `compareGreater` | |
+| `pcmpge16(a, b)` | `compareGreaterEqual` | |
+| `pcmplt16(a, b)` | `compareLess` | NaR is less than every real posit |
+| `pcmple16(a, b)` | `compareLessEqual` | |
 | `padd16(a, b)` | `addition` | correctly rounded |
 | `psub16(a, b)` | `subtraction` | correctly rounded |
 | `pmul16(a, b)` | `multiplication` | correctly rounded |
@@ -31,8 +37,7 @@ This is an early, partial implementation. Implemented so far:
 | `ftop16(x)` | conversion from `float` (§6.5) | correctly rounded |
 | `dtop16(x)` | conversion from `double` (§6.5) | correctly rounded |
 
-The rest of the 2022 standard is still to come: comparisons, the elementary
-functions, quire operations, and conversions to and from integers and other posit precisions.
+The rest of the 2022 standard is still to come: the elementary functions, quire operations, and conversions to and from integers and other posit precisions.
 The library is **not yet posit compliant**. Planned work outside the standard
 is listed in [TODO.md](TODO.md).
 
@@ -115,7 +120,8 @@ open, and this library settles them as follows.
 ```sh
 make                  # builds libposit.a
 make test             # runs the unit tests (a few seconds)
-make test-exhaustive  # all 2^32 operand pairs per operation and all 2^32 floats (slow)
+make test-exhaustive  # all 2^32 operand pairs per operation, all 2^32 floats,
+                      # and all 2^32 comparison pairs (slow)
 make clean
 ```
 
@@ -128,6 +134,8 @@ with the standard's Section 4.1 algorithm. It covers:
 - identities over all 65,536 posits;
 - all eight Section 5.2 basic functions on all 65,536 posits. `next` and
   `prior` are checked against an independent sort of all posits by value;
+- the six Section 5.3 comparisons, against the same sort, for each posit
+  against its neighbours and special values, plus random pairs;
 - one operand fixed with the other run exhaustively;
 - 1,000,000 random pairs per operation;
 - posit to float and double for all 65,536 posits, including the exact NaN

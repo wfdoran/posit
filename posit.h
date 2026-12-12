@@ -4,6 +4,7 @@
 /* A C11 implementation of posit arithmetic (2022 standard).  */
 
 #include <stdint.h>
+#include <stdbool.h>
 
 typedef struct {
   uint16_t v;
@@ -38,6 +39,21 @@ posit16_t pfloor16(posit16_t x);
 posit16_t pnext16(posit16_t x);
 
 posit16_t pprior16(posit16_t x);
+
+/* 5.3 Comparison functions of two posit value arguments. */
+
+bool pcmpeq16(posit16_t a, posit16_t b);
+
+bool pcmpneq16(posit16_t a, posit16_t b);
+
+bool pcmpgt16(posit16_t a, posit16_t b);
+
+bool pcmpge16(posit16_t a, posit16_t b);
+
+bool pcmplt16(posit16_t a, posit16_t b);
+
+bool pcmple16(posit16_t a, posit16_t b);
+
 
 /* 5.4 Arithmetic functions of two posit value arguments. */
 

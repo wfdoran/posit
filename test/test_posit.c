@@ -1,5 +1,5 @@
-/* Unit tests for posit16: the Section 5.2 basic functions, add, sub, mul,
-   div and float/double conversions.
+/* Unit tests for posit16: the Section 5.2 basic functions, the Section 5.3
+   comparisons, add, sub, mul, div and float/double conversions.
 
    Each result is checked against a reference that is independent of
    posit.c: operands are decoded to double with a direct reading of the
@@ -780,6 +780,104 @@ static void test_basic_all(void)
   }
 }
 
+/* ---------- 5.3 Comparison functions ---------- */
+
+/* Reference order: rank by real value from the independent sort, with NaR
+   below everything (Section 5.3) and equal only to itself.  Requires
+   by_value_init().  */
+static int ref_rank(uint16_t p)
+{
+  return value_index[p] + 1; /* NaR has index -1, so rank 0 */
+}
+
+static void check_compare(uint16_t a, uint16_t b)
+{
+  posit16_t pa = { .v = a }, pb = { .v = b };
+  int ra = ref_rank(a), rb = ref_rank(b);
+  struct { const char *name; bool got, want; } r[] = {
+    { "pcmpeq16", pcmpeq16(pa, pb), ra == rb },
+    { "pcmpneq16", pcmpneq16(pa, pb), ra != rb },
+    { "pcmpgt16", pcmpgt16(pa, pb), ra > rb },
+    { "pcmpge16", pcmpge16(pa, pb), ra >= rb },
+    { "pcmplt16", pcmplt16(pa, pb), ra < rb },
+    { "pcmple16", pcmple16(pa, pb), ra <= rb },
+  };
+  for (size_t i = 0; i < sizeof r / sizeof r[0]; i++) {
+    checks++;
+    if (r[i].got != r[i].want) {
+      failures++;
+      if (failures <= MAX_REPORTED)
+        printf("  FAIL %s(0x%04X, 0x%04X) = %d, expected %d\n", r[i].name, a,
+               b, r[i].got, r[i].want);
+    }
+  }
+}
+
+static void expect_cmp(const char *name, bool got, bool want)
+{
+  checks++;
+  if (got != want) {
+    failures++;
+    printf("  FAIL %s = %d, expected %d\n", name, got, want);
+  }
+}
+
+static void test_compare(long n)
+{
+  const posit16_t NAR = POSIT16_NAR, ZERO = POSIT16_ZERO, ONE = POSIT16_ONE,
+                  M_ONE = { .v = 0xC000 }, MAXP = POSIT16_MAXPOS,
+                  M_MAXP = { .v = 0x8001 }, MINP = POSIT16_MINPOS,
+                  M_MINP = { .v = 0xFFFF };
+
+  section("comparisons known values");
+  expect_cmp("NaR == NaR", pcmpeq16(NAR, NAR), true);   /* Section 5.1 */
+  expect_cmp("NaR != NaR", pcmpneq16(NAR, NAR), false);
+  expect_cmp("NaR < -maxPos", pcmplt16(NAR, M_MAXP), true);
+  expect_cmp("NaR <= NaR", pcmple16(NAR, NAR), true);
+  expect_cmp("NaR > 0", pcmpgt16(NAR, ZERO), false);
+  expect_cmp("NaR >= NaR", pcmpge16(NAR, NAR), true);
+  expect_cmp("maxPos > NaR", pcmpgt16(MAXP, NAR), true);
+  expect_cmp("-1 < 1", pcmplt16(M_ONE, ONE), true);
+  expect_cmp("-minPos < 0", pcmplt16(M_MINP, ZERO), true);
+  expect_cmp("0 < minPos", pcmplt16(ZERO, MINP), true);
+  expect_cmp("-maxPos < -1", pcmplt16(M_MAXP, M_ONE), true);
+  expect_cmp("1 >= 1", pcmpge16(ONE, ONE), true);
+  expect_cmp("1 > 1", pcmpgt16(ONE, ONE), false);
+  expect_cmp("1 == 1", pcmpeq16(ONE, ONE), true);
+  expect_cmp("1 != -1", pcmpneq16(ONE, M_ONE), true);
+
+  section("comparisons: each posit against neighbours and specials");
+  for (uint32_t i = 0; i < 0x10000; i++) {
+    static const uint16_t specials[] = { 0x8000, 0x8001, 0xC000, 0xFFFF,
+                                         0x0000, 0x0001, 0x4000, 0x7FFF };
+    uint16_t a = (uint16_t)i;
+    check_compare(a, a);
+    check_compare(a, (uint16_t)(a + 1u));
+    check_compare((uint16_t)(a + 1u), a);
+    for (size_t s = 0; s < sizeof specials / sizeof specials[0]; s++) {
+      check_compare(a, specials[s]);
+      check_compare(specials[s], a);
+    }
+  }
+
+  printf("comparisons random pairs (%ld)\n", n);
+  for (long i = 0; i < n; i++) {
+    uint64_t r = rng_next();
+    check_compare((uint16_t)r, (uint16_t)(r >> 16));
+  }
+}
+
+static void test_compare_all_pairs(void)
+{
+  long before = failures;
+  printf("all 2^32 pairs: comparisons ...");
+  fflush(stdout);
+  for (uint32_t a = 0; a < 0x10000; a++)
+    for (uint32_t b = 0; b < 0x10000; b++)
+      check_compare((uint16_t)a, (uint16_t)b);
+  printf(" %s\n", failures == before ? "ok" : "FAILED");
+}
+
 int main(int argc, char **argv)
 {
   long nrandom = 1000000;
@@ -801,6 +899,7 @@ int main(int argc, char **argv)
   test_random(nrandom);
   test_basic_known();
   test_basic_all();
+  test_compare(nrandom);
   test_to_ieee();
   test_from_ieee_known();
   test_from_ieee_boundaries();
@@ -808,6 +907,7 @@ int main(int argc, char **argv)
   if (exhaustive) {
     test_all_pairs();
     test_all_floats();
+    test_compare_all_pairs();
   }
 
   if (failures) {
