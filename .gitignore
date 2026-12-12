@@ -1,3 +1,5 @@
 *.o
 *.a
+*~
 test/test_posit
+demos/demo1
