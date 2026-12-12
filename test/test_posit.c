@@ -1,4 +1,5 @@
-/* Unit tests for posit16 add, sub, mul, div and float/double conversions.
+/* Unit tests for posit16: the Section 5.2 basic functions, add, sub, mul,
+   div and float/double conversions.
 
    Each result is checked against a reference that is independent of
    posit.c: operands are decoded to double with a direct reading of the
@@ -608,6 +609,177 @@ static void test_all_floats(void)
   printf(" %s\n", failures == before ? "ok" : "FAILED");
 }
 
+/* ---------- 5.2 Basic functions of one posit value argument ---------- */
+
+static double signed_val(uint16_t p) /* p != NaR */
+{
+  return (p & 0x8000) ? -pos_val[(uint16_t)(0u - p)] : pos_val[p];
+}
+
+/* All 65,535 real posits in increasing order of value, independent of the
+   claim that value order equals 2's complement order.  */
+static uint16_t by_value[0xFFFF];
+static int value_index[0x10000]; /* inverse of by_value; -1 for NaR */
+
+static int cmp_by_value(const void *a, const void *b)
+{
+  double x = signed_val(*(const uint16_t *)a);
+  double y = signed_val(*(const uint16_t *)b);
+  return (x > y) - (x < y);
+}
+
+static void by_value_init(void)
+{
+  int n = 0;
+  for (uint32_t i = 0; i < 0x10000; i++)
+    if (i != POSIT16_NAR_BITS)
+      by_value[n++] = (uint16_t)i;
+  qsort(by_value, 0xFFFF, sizeof by_value[0], cmp_by_value);
+  value_index[POSIT16_NAR_BITS] = -1;
+  for (int i = 0; i < 0xFFFF; i++)
+    value_index[by_value[i]] = i;
+}
+
+enum fn1 {
+  F_NEG, F_ABS, F_SIGN, F_NEAREST, F_CEIL, F_FLOOR, F_NEXT, F_PRIOR, F_COUNT
+};
+static const char *fn1_name[] = { "pneg16",   "pabs16",  "psign16",
+                                  "pnearest16", "pceil16", "pfloor16",
+                                  "pnext16",  "pprior16" };
+
+static uint16_t run_fn1(enum fn1 f, uint16_t a)
+{
+  posit16_t x = { .v = a }, c = { .v = 0 };
+  switch (f) {
+  case F_NEG: c = pneg16(x); break;
+  case F_ABS: c = pabs16(x); break;
+  case F_SIGN: c = psign16(x); break;
+  case F_NEAREST: c = pnearest16(x); break;
+  case F_CEIL: c = pceil16(x); break;
+  case F_FLOOR: c = pfloor16(x); break;
+  case F_NEXT: c = pnext16(x); break;
+  case F_PRIOR: c = pprior16(x); break;
+  case F_COUNT: break;
+  }
+  return c.v;
+}
+
+/* Nearest integer, ties to even, without depending on the FP rounding
+   mode.  */
+static double ref_nearest(double x)
+{
+  double f = floor(x), d = x - f;
+  if (d > 0.5 || (d == 0.5 && fmod(f, 2.0) != 0.0))
+    f += 1.0;
+  return f;
+}
+
+/* Integer results are exactly representable, so ref_round does not
+   actually round them.  It also turns -0.0 into posit zero.  */
+static uint16_t ref_fn1(enum fn1 f, uint16_t a, int idx)
+{
+  double x;
+
+  if (f == F_NEXT) /* successor in value order; maxPos -> NaR -> -maxPos */
+    return a == POSIT16_NAR_BITS ? by_value[0]
+           : idx == 0xFFFE      ? POSIT16_NAR_BITS
+                                : by_value[idx + 1];
+  if (f == F_PRIOR)
+    return a == POSIT16_NAR_BITS ? by_value[0xFFFE]
+           : idx == 0           ? POSIT16_NAR_BITS
+                                : by_value[idx - 1];
+  if (a == POSIT16_NAR_BITS)
+    return POSIT16_NAR_BITS;
+
+  x = signed_val(a);
+  switch (f) {
+  case F_NEG: x = -x; break;
+  case F_ABS: x = fabs(x); break;
+  case F_SIGN: x = (x > 0) - (x < 0); break;
+  case F_NEAREST: x = ref_nearest(x); break;
+  case F_CEIL: x = ceil(x); break;
+  case F_FLOOR: x = floor(x); break;
+  default: break;
+  }
+  return ref_round(x);
+}
+
+static void expect1(enum fn1 f, uint16_t a, uint16_t want)
+{
+  uint16_t got = run_fn1(f, a);
+  checks++;
+  if (got != want) {
+    failures++;
+    if (failures <= MAX_REPORTED)
+      printf("  FAIL %s(0x%04X) = 0x%04X, expected 0x%04X\n", fn1_name[f], a,
+             got, want);
+  }
+}
+
+static void test_basic_known(void)
+{
+  const uint16_t NAR = POSIT16_NAR_BITS, ZERO = POSIT16_ZERO_BITS,
+                 ONE = POSIT16_ONE_BITS, M_ONE = 0xC000, TWO = 0x4800,
+                 M_TWO = 0xB800, HALF = 0x3800, M_HALF = 0xC800,
+                 ONE_HALF = 0x4400, M_ONE_HALF = 0xBC00, TWO_HALF = 0x4A00,
+                 MAXP = POSIT16_MAXPOS_BITS, MINP = POSIT16_MINPOS_BITS,
+                 M_MAXP = 0x8001, M_MINP = 0xFFFF;
+
+  section("basic functions known values");
+  expect1(F_NEG, ONE, M_ONE);
+  expect1(F_NEG, ZERO, ZERO);
+  expect1(F_NEG, NAR, NAR);
+  expect1(F_NEG, MAXP, M_MAXP);
+  expect1(F_ABS, M_ONE, ONE);
+  expect1(F_ABS, ONE, ONE);
+  expect1(F_ABS, NAR, NAR);
+  expect1(F_ABS, M_MINP, MINP);
+  expect1(F_SIGN, MINP, ONE);
+  expect1(F_SIGN, M_MAXP, M_ONE);
+  expect1(F_SIGN, ZERO, ZERO);
+  expect1(F_SIGN, NAR, NAR);               /* Section 5.1 */
+
+  expect1(F_NEAREST, HALF, ZERO);          /* tie to even 0 */
+  expect1(F_NEAREST, M_HALF, ZERO);        /* no negative zero */
+  expect1(F_NEAREST, ONE_HALF, TWO);       /* tie to even 2 */
+  expect1(F_NEAREST, TWO_HALF, TWO);       /* tie to even 2 */
+  expect1(F_NEAREST, M_ONE_HALF, M_TWO);
+  expect1(F_NEAREST, MINP, ZERO);
+  expect1(F_NEAREST, MAXP, MAXP);
+  expect1(F_NEAREST, NAR, NAR);
+  expect1(F_CEIL, MINP, ONE);
+  expect1(F_CEIL, M_MINP, ZERO);
+  expect1(F_CEIL, M_ONE_HALF, M_ONE);
+  expect1(F_CEIL, MAXP, MAXP);
+  expect1(F_CEIL, NAR, NAR);
+  expect1(F_FLOOR, MINP, ZERO);
+  expect1(F_FLOOR, M_MINP, M_ONE);
+  expect1(F_FLOOR, ONE_HALF, ONE);
+  expect1(F_FLOOR, M_MAXP, M_MAXP);
+  expect1(F_FLOOR, NAR, NAR);
+
+  expect1(F_NEXT, ZERO, MINP);
+  expect1(F_NEXT, M_MINP, ZERO);
+  expect1(F_NEXT, MAXP, NAR);              /* wraps */
+  expect1(F_NEXT, NAR, M_MAXP);
+  expect1(F_PRIOR, ZERO, M_MINP);
+  expect1(F_PRIOR, MINP, ZERO);
+  expect1(F_PRIOR, M_MAXP, NAR);           /* wraps */
+  expect1(F_PRIOR, NAR, MAXP);
+}
+
+static void test_basic_all(void)
+{
+  section("basic functions (all posits)");
+  by_value_init();
+  for (uint32_t i = 0; i < 0x10000; i++) {
+    uint16_t a = (uint16_t)i;
+    int idx = value_index[a];
+    for (int f = 0; f < F_COUNT; f++)
+      expect1((enum fn1)f, a, ref_fn1((enum fn1)f, a, idx));
+  }
+}
+
 int main(int argc, char **argv)
 {
   long nrandom = 1000000;
@@ -627,6 +799,8 @@ int main(int argc, char **argv)
   test_identities();
   test_one_exhaustive();
   test_random(nrandom);
+  test_basic_known();
+  test_basic_all();
   test_to_ieee();
   test_from_ieee_known();
   test_from_ieee_boundaries();

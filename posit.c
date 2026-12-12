@@ -145,6 +145,121 @@ static uint16_t encode16(int sign, int scale, uint64_t sig, int sticky)
   return sign ? negate_bits16(p) : p;
 }
 
+/* ---------- 5.2 Basic functions of one posit value argument ---------- */
+
+posit16_t pneg16(posit16_t x)
+{
+  /* 2's complement; leaves 0 and NaR unchanged.  */
+  posit16_t c = { .v = negate_bits16(x.v) };
+  return c;
+}
+
+posit16_t pabs16(posit16_t x)
+{
+  /* NaR is its own negation, so it stays NaR.  */
+  posit16_t c = { .v = (x.v & 0x8000) ? negate_bits16(x.v) : x.v };
+  return c;
+}
+
+posit16_t psign16(posit16_t x)
+{
+  posit16_t c;
+
+  if (x.v == POSIT16_NAR_BITS || x.v == POSIT16_ZERO_BITS)
+    c.v = x.v; /* sign(NaR) is NaR, sign(0) is 0 */
+  else if (x.v & 0x8000)
+    c.v = negate_bits16(POSIT16_ONE_BITS);
+  else
+    c.v = POSIT16_ONE_BITS;
+  return c;
+}
+
+enum round_int_mode { RI_NEAREST, RI_CEIL, RI_FLOOR };
+
+/* Round x to an integer-valued posit.  Every posit16 with |x| >= 512 is
+   already an integer, and every integer up to 512 is a posit16, so the
+   result is always exact; no Section 4.1 rounding is needed.  */
+static uint16_t round_int16(uint16_t x, enum round_int_mode mode)
+{
+  unpacked16 u;
+  uint32_t n; /* magnitude of the result */
+  int up;     /* round the magnitude up */
+  int top;
+
+  if (x == POSIT16_NAR_BITS || x == POSIT16_ZERO_BITS)
+    return x;
+
+  u = decode16(x);
+  if (u.scale >= 11)
+    return x; /* at most 11 fraction bits: already an integer */
+
+  if (u.scale < 0) {
+    /* 0 < |x| < 1: the integer part is 0.  The fraction is above, at or
+       below one half when scale is -1 with fraction bits, -1 exactly, or
+       less than -1.  */
+    int above_half = u.scale == -1 && u.sig != UINT32_C(0x80000000);
+    n = 0;
+    if (mode == RI_NEAREST)
+      up = above_half; /* exactly one half rounds to 0, the even integer */
+    else
+      up = (mode == RI_CEIL) != u.sign; /* away from zero for ceil of a
+                                           positive or floor of a negative */
+  } else {
+    int shift = 31 - u.scale; /* 21..31 */
+    uint32_t rem = u.sig & ((UINT32_C(1) << shift) - 1);
+    uint32_t half = UINT32_C(1) << (shift - 1);
+
+    n = u.sig >> shift;
+    if (rem == 0)
+      return x; /* already an integer */
+    if (mode == RI_NEAREST)
+      up = rem > half || (rem == half && (n & 1));
+    else
+      up = (mode == RI_CEIL) != u.sign;
+  }
+
+  n += (uint32_t)up;
+  if (n == 0)
+    return POSIT16_ZERO_BITS; /* no negative zero */
+  top = 31 - clz32(n);
+  return encode16(u.sign, top, (uint64_t)n << (62 - top), 0);
+}
+
+posit16_t pnearest16(posit16_t x)
+{
+  posit16_t c = { .v = round_int16(x.v, RI_NEAREST) };
+  return c;
+}
+
+posit16_t pceil16(posit16_t x)
+{
+  posit16_t c = { .v = round_int16(x.v, RI_CEIL) };
+  return c;
+}
+
+posit16_t pfloor16(posit16_t x)
+{
+  posit16_t c = { .v = round_int16(x.v, RI_FLOOR) };
+  return c;
+}
+
+/* next and prior step through the representations as bit strings,
+   wrapping around: next(maxPos) is NaR and next(NaR) is -maxPos.  They are
+   the only functions that do not map NaR to NaR (Section 5.1).  */
+posit16_t pnext16(posit16_t x)
+{
+  posit16_t c = { .v = (uint16_t)(x.v + 1u) };
+  return c;
+}
+
+posit16_t pprior16(posit16_t x)
+{
+  posit16_t c = { .v = (uint16_t)(x.v - 1u) };
+  return c;
+}
+
+/* ---------- 5.4 Arithmetic functions of two posit value arguments ---------- */
+
 static uint16_t add_bits16(uint16_t a, uint16_t b)
 {
   unpacked16 ua, ub, big, small;

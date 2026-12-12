@@ -21,6 +21,24 @@ typedef struct {
 #define POSIT16_MAXPOS ((posit16_t) {.v = POSIT16_MAXPOS_BITS})
 #define POSIT16_MINPOS ((posit16_t) {.v = POSIT16_MINPOS_BITS})
 
+/* 5.2 Basic functions of one posit value argument. */
+
+posit16_t pneg16(posit16_t x);
+
+posit16_t pabs16(posit16_t x);
+
+posit16_t psign16(posit16_t x);
+
+posit16_t pnearest16(posit16_t x);
+
+posit16_t pceil16(posit16_t x);
+
+posit16_t pfloor16(posit16_t x);
+
+posit16_t pnext16(posit16_t x);
+
+posit16_t pprior16(posit16_t x);
+
 /* 5.4 Arithmetic functions of two posit value arguments. */
 
 posit16_t padd16(posit16_t a, posit16_t b);

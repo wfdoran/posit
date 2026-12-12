@@ -14,6 +14,14 @@ This is an early, partial implementation. Implemented so far:
 
 | Function | Standard name | Notes |
 |---|---|---|
+| `pneg16(x)` | `negate` | exact |
+| `pabs16(x)` | `abs` | exact |
+| `psign16(x)` | `sign` | 1, -1 or 0 as a posit; `sign(NaR)` is NaR |
+| `pnearest16(x)` | `nearestInt` | ties to the even integer |
+| `pceil16(x)` | `ceil` | |
+| `pfloor16(x)` | `floor` | |
+| `pnext16(x)` | `next` | wraps: `next(maxPos)` is NaR, `next(NaR)` is -maxPos |
+| `pprior16(x)` | `prior` | wraps: `prior(-maxPos)` is NaR, `prior(NaR)` is maxPos |
 | `padd16(a, b)` | `addition` | correctly rounded |
 | `psub16(a, b)` | `subtraction` | correctly rounded |
 | `pmul16(a, b)` | `multiplication` | correctly rounded |
@@ -23,9 +31,8 @@ This is an early, partial implementation. Implemented so far:
 | `ftop16(x)` | conversion from `float` (§6.5) | correctly rounded |
 | `dtop16(x)` | conversion from `double` (§6.5) | correctly rounded |
 
-The rest of the 2022 standard is still to come: comparisons, negate, abs,
-sign, rounding to integers, next and prior, the elementary functions, quire
-operations, and conversions to and from integers and other posit precisions.
+The rest of the 2022 standard is still to come: comparisons, the elementary
+functions, quire operations, and conversions to and from integers and other posit precisions.
 The library is **not yet posit compliant**. Planned work outside the standard
 is listed in [TODO.md](TODO.md).
 
@@ -119,6 +126,8 @@ with the standard's Section 4.1 algorithm. It covers:
 - known values;
 - every pair drawn from a set of edge-case values;
 - identities over all 65,536 posits;
+- all eight Section 5.2 basic functions on all 65,536 posits. `next` and
+  `prior` are checked against an independent sort of all posits by value;
 - one operand fixed with the other run exhaustively;
 - 1,000,000 random pairs per operation;
 - posit to float and double for all 65,536 posits, including the exact NaN
