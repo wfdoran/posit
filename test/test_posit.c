@@ -27,6 +27,10 @@
    on every input for one-argument functions, and on fixed structured and
    pseudo-random input sets for the others.
 
+   The Section 5.11 quire functions are checked against a separate 288-bit
+   integer reference (32-bit limbs) whose results are rounded through the
+   double reference above, and against add, sub and mul.
+
    Usage: test_posit [random-cases] [--exhaustive]
           test_posit --dump NAME  */
 
@@ -1376,6 +1380,473 @@ static void test_more_known(void)
   EXPECTN(rootn, P(-2), LLONG_MIN, NAR);
 }
 
+/* ---------- Section 5.11 quire functions ---------- */
+
+/* Reference quire: a 288-bit 2's complement integer (nine 32-bit limbs,
+   least significant first) times 2^-112, which cannot overflow during one
+   operation, plus a NaR flag.  After each operation the value must fit the
+   256-bit quire and must not be -2^255 (the NaR encoding), or it is NaR.  */
+typedef struct {
+  uint32_t w[9];
+  int nar;
+} rq_t;
+
+static const rq_t RQ_ZERO = { { 0 }, 0 };
+
+static rq_t rq_neg(rq_t a)
+{
+  uint64_t c = 1;
+  for (int i = 0; i < 9; i++) {
+    c += (uint32_t)~a.w[i];
+    a.w[i] = (uint32_t)c;
+    c >>= 32;
+  }
+  return a;
+}
+
+static void rq_check(rq_t *a)
+{
+  int nar_pattern = a->w[8] == UINT32_MAX && a->w[7] == UINT32_C(0x80000000);
+  for (int i = 0; i < 7; i++)
+    nar_pattern = nar_pattern && a->w[i] == 0;
+  if (a->w[8] != ((a->w[7] >> 31) ? UINT32_MAX : 0) || nar_pattern)
+    a->nar = 1;
+}
+
+static rq_t rq_add(rq_t a, rq_t b)
+{
+  uint64_t c = 0;
+  if (a.nar || b.nar)
+    return (rq_t){ { 0 }, 1 };
+  for (int i = 0; i < 9; i++) {
+    c += (uint64_t)a.w[i] + b.w[i];
+    a.w[i] = (uint32_t)c;
+    c >>= 32;
+  }
+  rq_check(&a);
+  return a;
+}
+
+/* x must be a multiple of 2^-112 below 2^225 in magnitude, or NaN.  */
+static rq_t rq_from_double(double x)
+{
+  rq_t r = RQ_ZERO;
+  double y;
+
+  if (isnan(x)) {
+    r.nar = 1;
+    return r;
+  }
+  y = ldexp(fabs(x), 112); /* an integer, exactly */
+  for (int i = 8; i >= 0; i--) {
+    double d = ldexp(1.0, 32 * i), limb = floor(y / d);
+    r.w[i] = (uint32_t)limb;
+    y -= limb * d;
+  }
+  return x < 0 ? rq_neg(r) : r;
+}
+
+static int rq_bit(const rq_t *a, int k)
+{
+  return k >= 0 && (int)((a->w[k / 32] >> (k % 32)) & 1);
+}
+
+/* Round with ref_round: the magnitude is cut to 41 significant bits, with
+   the last bit set if anything nonzero was cut (round to odd).  Posit16
+   values and midpoints have at most 13 significant bits, so every
+   comparison ref_round makes comes out as it would for the exact value. */
+static uint16_t rq_round(rq_t a)
+{
+  int neg, top;
+  uint64_t m = 0;
+  int sticky = 0;
+  double d;
+
+  if (a.nar)
+    return POSIT16_NAR_BITS;
+  neg = (int)(a.w[8] >> 31);
+  if (neg)
+    a = rq_neg(a);
+  for (top = 287; top >= 0 && !rq_bit(&a, top); top--)
+    continue;
+  if (top < 0)
+    return POSIT16_ZERO_BITS;
+  for (int k = top; k > top - 41; k--)
+    m = 2 * m + (uint64_t)rq_bit(&a, k);
+  for (int k = top - 41; k >= 0; k--)
+    sticky |= rq_bit(&a, k);
+  d = ldexp((double)(m | (uint64_t)sticky), top - 40 - 112);
+  return ref_round(neg ? -d : d);
+}
+
+static int rq_matches(const rq_t *r, quire16_t q)
+{
+  if (r->nar)
+    return q.v[3] == UINT64_C(0x8000000000000000)
+           && (q.v[0] | q.v[1] | q.v[2]) == 0;
+  for (int i = 0; i < 4; i++)
+    if (q.v[i] != (r->w[2 * i] | (uint64_t)r->w[2 * i + 1] << 32))
+      return 0;
+  return 1;
+}
+
+static rq_t rq_posit(uint16_t p)
+{
+  return rq_from_double(ref_value(p, 16));
+}
+
+static rq_t rq_product(uint16_t a, uint16_t b) /* exact in double */
+{
+  return rq_from_double(ref_value(a, 16) * ref_value(b, 16));
+}
+
+static void expect_quire(const char *what, quire16_t got, rq_t want)
+{
+  checks++;
+  if (!rq_matches(&want, got)) {
+    failures++;
+    printf("  FAIL %s = %016llX %016llX %016llX %016llX\n", what,
+           (unsigned long long)got.v[3], (unsigned long long)got.v[2],
+           (unsigned long long)got.v[1], (unsigned long long)got.v[0]);
+  }
+}
+
+static int q_is_nar(quire16_t q)
+{
+  return q.v[3] == UINT64_C(0x8000000000000000)
+         && (q.v[0] | q.v[1] | q.v[2]) == 0;
+}
+
+static posit16_t P_(double x)
+{
+  return PB(P(x));
+}
+
+static void test_quire_known(void)
+{
+  const posit16_t ONE = POSIT16_ONE, MAXP = POSIT16_MAXPOS,
+                  MINP = POSIT16_MINPOS, NAR = POSIT16_NAR;
+  quire16_t q, big;
+  char what[64];
+
+  section("Section 5.11 quire known values");
+  q = p16_ptoq(ONE); /* bit 112 */
+  checks++;
+  if (q.v[0] != 0 || q.v[1] != UINT64_C(1) << 48 || q.v[2] != 0
+      || q.v[3] != 0) {
+    failures++;
+    printf("  FAIL p16_ptoq(1) is not bit 112\n");
+  }
+  q = p16_qmuladd(QUIRE16_ZERO, MINP, MINP); /* 2^-112: bit 0 */
+  checks++;
+  if (q.v[0] != 1 || q.v[1] != 0 || q.v[2] != 0 || q.v[3] != 0) {
+    failures++;
+    printf("  FAIL minPos * minPos is not bit 0\n");
+  }
+  expect_bits("p16_qtop(minPos^2)", p16_qtop(q).v, POSIT16_MINPOS_BITS);
+  q = p16_qmulsub(QUIRE16_ZERO, MINP, MINP); /* all ones */
+  checks++;
+  if ((q.v[0] & q.v[1] & q.v[2] & q.v[3]) != UINT64_MAX) {
+    failures++;
+    printf("  FAIL -(minPos * minPos) is not all ones\n");
+  }
+  expect_bits("p16_qtop(-minPos^2)", p16_qtop(q).v, 0xFFFF);
+
+  /* maxPos^2 + 1 - maxPos^2 is exactly 1.  */
+  q = p16_qmuladd(QUIRE16_ZERO, MAXP, MAXP);
+  q = p16_qadd(q, ONE);
+  expect_bits("p16_qtop(maxPos^2 + 1)", p16_qtop(q).v,
+              POSIT16_MAXPOS_BITS);
+  q = p16_qmulsub(q, MAXP, MAXP);
+  expect_bits("p16_qtop(maxPos^2 + 1 - maxPos^2)", p16_qtop(q).v,
+              POSIT16_ONE_BITS);
+  q = p16_qsub(q, ONE);
+  expect_bits("p16_qtop(... - 1)", p16_qtop(q).v, POSIT16_ZERO_BITS);
+  checks++;
+  if (q.v[0] | q.v[1] | q.v[2] | q.v[3]) {
+    failures++;
+    printf("  FAIL quire zero is not all zero bits\n");
+  }
+
+  /* 1 + 2^-12 is the midpoint between 1 and the next posit, so it rounds
+     to the even 1.  2^-112 in the lowest limb breaks the tie either way. */
+  q = p16_qadd(p16_ptoq(ONE), P_(0x1p-12));
+  expect_bits("p16_qtop(1 + 2^-12)", p16_qtop(q).v, POSIT16_ONE_BITS);
+  expect_bits("p16_qtop(1 + 2^-12 + 2^-112)",
+              p16_qtop(p16_qmuladd(q, MINP, MINP)).v, 0x4001);
+  expect_bits("p16_qtop(1 + 2^-12 - 2^-112)",
+              p16_qtop(p16_qmulsub(q, MINP, MINP)).v, POSIT16_ONE_BITS);
+  /* The same at 2^20 + 2^13, where the leading bit is bit 132, so the
+     2^-112 lies in a limb below the 63 bits that are kept.  */
+  q = p16_qadd(p16_ptoq(P_(0x1p20)), P_(0x1p13));
+  expect_bits("p16_qtop(2^20 + 2^13)", p16_qtop(q).v, P(0x1p20));
+  expect_bits("p16_qtop(2^20 + 2^13 + 2^-112)",
+              p16_qtop(p16_qmuladd(q, MINP, MINP)).v,
+              (uint16_t)(P(0x1p20) + 1));
+  expect_bits("p16_qtop(2^20 + 2^13 - 2^-112)",
+              p16_qtop(p16_qmulsub(q, MINP, MINP)).v, P(0x1p20));
+
+  /* 2^224 doubled 30 times is 2^254, the largest power of 2; once more
+     overflows.  The same for negative values ends on -2^255, which is the
+     NaR encoding.  */
+  for (int neg = 0; neg < 2; neg++) {
+    big = neg ? p16_qmulsub(QUIRE16_ZERO, MAXP, MAXP)
+              : p16_qmuladd(QUIRE16_ZERO, MAXP, MAXP);
+    for (int i = 0; i < 30; i++)
+      big = p16_qaddq(big, big);
+    snprintf(what, sizeof what, "%s2^254 is not NaR", neg ? "-" : "");
+    checks++;
+    if (q_is_nar(big)) {
+      failures++;
+      printf("  FAIL %s\n", what);
+    }
+    expect_bits(neg ? "p16_qtop(-2^254)" : "p16_qtop(2^254)",
+                p16_qtop(big).v, neg ? 0x8001 : POSIT16_MAXPOS_BITS);
+    checks++;
+    if (!q_is_nar(p16_qaddq(big, big))) {
+      failures++;
+      printf("  FAIL %s2^255 is not NaR\n", neg ? "-" : "");
+    }
+  }
+  /* 2^254 + (2^254 - 2^-112) is the largest quire value: no overflow.  */
+  big = p16_qmuladd(QUIRE16_ZERO, MAXP, MAXP);
+  for (int i = 0; i < 30; i++)
+    big = p16_qaddq(big, big);
+  q = p16_qaddq(big, p16_qmulsub(big, MINP, MINP));
+  checks++;
+  if (q_is_nar(q) || q.v[3] != UINT64_C(0x7FFFFFFFFFFFFFFF)
+      || (q.v[0] & q.v[1] & q.v[2]) != UINT64_MAX) {
+    failures++;
+    printf("  FAIL largest quire value\n");
+  }
+  checks++;
+  if (!q_is_nar(p16_qmuladd(q, MINP, MINP))) {
+    failures++;
+    printf("  FAIL largest quire value + minPos^2 is not NaR\n");
+  }
+
+  /* NaR in, NaR out.  */
+  q = p16_ptoq(ONE);
+  checks += 12;
+  failures += !q_is_nar(p16_ptoq(NAR));
+  failures += !q_is_nar(p16_qneg(QUIRE16_NAR));
+  failures += !q_is_nar(p16_qabs(QUIRE16_NAR));
+  failures += !q_is_nar(p16_qadd(q, NAR));
+  failures += !q_is_nar(p16_qadd(QUIRE16_NAR, ONE));
+  failures += !q_is_nar(p16_qsub(q, NAR));
+  failures += !q_is_nar(p16_qaddq(q, QUIRE16_NAR));
+  failures += !q_is_nar(p16_qsubq(QUIRE16_NAR, q));
+  failures += !q_is_nar(p16_qmuladd(q, NAR, POSIT16_ZERO));
+  failures += !q_is_nar(p16_qmulsub(q, POSIT16_ZERO, NAR));
+  failures += !q_is_nar(p16_qmuladd(QUIRE16_NAR, ONE, ONE));
+  failures += p16_qtop(QUIRE16_NAR).v != POSIT16_NAR_BITS;
+  expect_bits("p16_qtop(QUIRE16_ZERO)", p16_qtop(QUIRE16_ZERO).v,
+              POSIT16_ZERO_BITS);
+}
+
+static void test_quire_all_posits(void)
+{
+  char what[64];
+
+  section("Section 5.11 ptoq, qtop, qneg, qabs on all posits");
+  for (uint32_t i = 0; i < 0x10000; i++) {
+    uint16_t p = (uint16_t)i, np = (uint16_t)(0u - i);
+    uint16_t ap = (p & 0x8000) && p != 0x8000 ? np : p;
+    quire16_t q = p16_ptoq(PB(p));
+    snprintf(what, sizeof what, "p16_ptoq(0x%04X)", p);
+    expect_quire(what, q, rq_posit(p));
+    snprintf(what, sizeof what, "p16_qneg(p16_ptoq(0x%04X))", p);
+    expect_quire(what, p16_qneg(q), rq_posit(np));
+    snprintf(what, sizeof what, "p16_qabs(p16_ptoq(0x%04X))", p);
+    expect_quire(what, p16_qabs(q), rq_posit(ap));
+    snprintf(what, sizeof what, "p16_qtop(p16_ptoq(0x%04X))", p);
+    expect_bits(what, p16_qtop(q).v, p);
+  }
+}
+
+/* One quire operation on one or two posits agrees with the (exhaustively
+   tested) arithmetic functions.  */
+static void expect_pair(const char *what, uint16_t a, uint16_t b,
+                        uint16_t got, uint16_t want)
+{
+  checks++;
+  if (got != want) {
+    failures++;
+    printf("  FAIL %s, a = 0x%04X, b = 0x%04X: 0x%04X, expected 0x%04X\n",
+           what, a, b, got, want);
+  }
+}
+
+static void check_quire_pair(uint16_t a, uint16_t b)
+{
+  posit16_t pa = PB(a), pb = PB(b);
+  quire16_t qa = p16_ptoq(pa);
+  uint16_t mul = p16_mul(pa, pb).v;
+
+  expect_pair("p16_qtop(p16_qadd(ptoq(a), b))", a, b,
+              p16_qtop(p16_qadd(qa, pb)).v, p16_add(pa, pb).v);
+  expect_pair("p16_qtop(p16_qsub(ptoq(a), b))", a, b,
+              p16_qtop(p16_qsub(qa, pb)).v, p16_sub(pa, pb).v);
+  expect_pair("p16_qtop(p16_qsubq(ptoq(a), ptoq(b)))", a, b,
+              p16_qtop(p16_qsubq(qa, p16_ptoq(pb))).v, p16_sub(pa, pb).v);
+  expect_pair("p16_qtop(p16_qmuladd(0, a, b))", a, b,
+              p16_qtop(p16_qmuladd(QUIRE16_ZERO, pa, pb)).v, mul);
+  expect_pair("p16_qtop(p16_qmulsub(0, a, b))", a, b,
+              p16_qtop(p16_qmulsub(QUIRE16_ZERO, pa, pb)).v,
+              mul == POSIT16_NAR_BITS ? mul : (uint16_t)(0u - mul));
+}
+
+static void test_quire_pairs(long n)
+{
+  static const uint16_t sp[] = { 0x0000, 0x0001, 0x0002, 0x3FFF, 0x4000,
+                                 0x4001, 0x7FFE, 0x7FFF, 0x8000, 0x8001,
+                                 0x8002, 0xBFFF, 0xC000, 0xC001, 0xFFFE,
+                                 0xFFFF };
+  enum { NSP = sizeof sp / sizeof sp[0] };
+  uint64_t st = UINT64_C(0x51C0FFEE);
+
+  section("Section 5.11 single operations against add, sub, mul");
+  for (int i = 0; i < NSP; i++)
+    for (int j = 0; j < NSP; j++)
+      check_quire_pair(sp[i], sp[j]);
+  for (long i = 0; i < n; i++) {
+    uint64_t r = sm_next(&st);
+    check_quire_pair((uint16_t)r, (uint16_t)(r >> 16));
+  }
+}
+
+static void test_quire_all_pairs(void)
+{
+  section("Section 5.11 single operations, all 2^32 pairs");
+  for (uint32_t a = 0; a < 0x10000; a++)
+    for (uint32_t b = 0; b < 0x10000; b++)
+      check_quire_pair((uint16_t)a, (uint16_t)b);
+}
+
+static uint16_t random_posit(uint64_t *st)
+{
+  uint64_t r = sm_next(st);
+  if ((r & 511) == 0)
+    return POSIT16_NAR_BITS;
+  if (((r >> 9) & 3) == 0) { /* large magnitudes, to reach the carry bits */
+    uint16_t m = (uint16_t)(0x7FC0u + ((r >> 17) & 0x3F)); /* >= 2^36 */
+    return (r >> 16) & 1 ? (uint16_t)(0u - m) : m;
+  }
+  return (uint16_t)(r >> 16);
+}
+
+/* Random sequences of all ten operations on two accumulators, checked
+   against the reference after every step.  Every fourth sequence starts
+   near the top of the range and doubles often, to reach overflow.  */
+static void test_quire_sequences(long nseq)
+{
+  uint64_t st = UINT64_C(0xACC0ACC0ACC0);
+  char what[96];
+  long nar_seen = 0, steps = 0;
+
+  section("Section 5.11 random operation sequences against a reference");
+  for (long s = 0; s < nseq; s++) {
+    quire16_t q[2] = { QUIRE16_ZERO_INIT, QUIRE16_ZERO_INIT };
+    rq_t r[2] = { RQ_ZERO, RQ_ZERO };
+    int len = 1 + (int)(sm_next(&st) % 256);
+    int stress = s % 4 == 0; /* start big and double often: overflows */
+
+    if (stress)
+      for (int i = 0; i < 2; i++) {
+        uint16_t a = (uint16_t)(0x7FC0u + (sm_next(&st) & 0x3F));
+        q[i] = p16_qmuladd(q[i], PB(a), PB(a));
+        r[i] = rq_add(r[i], rq_product(a, a));
+      }
+
+    for (int k = 0; k < len; k++, steps++) {
+      uint64_t c = sm_next(&st);
+      int i = (int)(c & 1), op = (int)((c >> 1) % 32);
+      uint16_t a = random_posit(&st), b = random_posit(&st);
+      const char *name;
+
+      if (stress && op >= 16)
+        op = 18;
+      switch (op) {
+      case 0: case 1: case 2:
+        name = "p16_qadd";
+        q[i] = p16_qadd(q[i], PB(a));
+        r[i] = rq_add(r[i], rq_posit(a));
+        break;
+      case 3: case 4:
+        name = "p16_qsub";
+        q[i] = p16_qsub(q[i], PB(a));
+        r[i] = rq_add(r[i], rq_neg(rq_posit(a)));
+        break;
+      case 5: case 6: case 7: case 8:
+        name = "p16_qmuladd";
+        q[i] = p16_qmuladd(q[i], PB(a), PB(b));
+        r[i] = rq_add(r[i], rq_product(a, b));
+        break;
+      case 9: case 10: case 11:
+        name = "p16_qmulsub";
+        q[i] = p16_qmulsub(q[i], PB(a), PB(b));
+        r[i] = rq_add(r[i], rq_neg(rq_product(a, b)));
+        break;
+      case 12: case 13:
+        name = "p16_qaddq";
+        q[i] = p16_qaddq(q[i], q[1 - i]);
+        r[i] = rq_add(r[i], r[1 - i]);
+        break;
+      case 14: case 15:
+        name = "p16_qsubq";
+        q[i] = p16_qsubq(q[i], q[1 - i]);
+        r[i] = r[1 - i].nar ? r[1 - i] : rq_add(r[i], rq_neg(r[1 - i]));
+        break;
+      case 16:
+        name = "p16_qneg";
+        q[i] = p16_qneg(q[i]);
+        if (!r[i].nar)
+          r[i] = rq_neg(r[i]);
+        break;
+      case 17:
+        name = "p16_qabs";
+        q[i] = p16_qabs(q[i]);
+        if (!r[i].nar && (r[i].w[8] >> 31))
+          r[i] = rq_neg(r[i]);
+        break;
+      case 18: case 19: case 20: case 21:
+        name = "p16_qaddq (doubling)";
+        q[i] = p16_qaddq(q[i], q[i]);
+        r[i] = rq_add(r[i], r[i]);
+        break;
+      default:
+        name = "p16_ptoq";
+        q[i] = p16_ptoq(PB(a));
+        r[i] = rq_posit(a);
+        break;
+      }
+      nar_seen += r[i].nar;
+      checks += 2;
+      if (!rq_matches(&r[i], q[i])) {
+        snprintf(what, sizeof what, "%s (sequence %ld, step %d)", name, s,
+                 k);
+        checks--;
+        expect_quire(what, q[i], r[i]);
+      }
+      if (p16_qtop(q[i]).v != rq_round(r[i])) {
+        snprintf(what, sizeof what,
+                 "p16_qtop after %s (sequence %ld, step %d)", name, s, k);
+        checks--;
+        expect_bits(what, p16_qtop(q[i]).v, rq_round(r[i]));
+      }
+      if (failures > 20)
+        return;
+    }
+  }
+  /* The sequences must reach NaR (by overflow or NaR inputs) often
+     enough to test it, but not so often that little else is tested.  */
+  checks++;
+  if (nar_seen < steps / 50 || nar_seen > steps / 2) {
+    failures++;
+    printf("  FAIL sequences hit NaR in %ld of %ld steps\n", nar_seen, steps);
+  }
+}
+
 int main(int argc, char **argv)
 {
   long nrandom = 1000000;
@@ -1408,7 +1879,12 @@ int main(int argc, char **argv)
   test_from_ieee_known();
   test_from_ieee_boundaries();
   test_from_ieee_random(nrandom);
+  test_quire_known();
+  test_quire_all_posits();
+  test_quire_pairs(nrandom);
+  test_quire_sequences(nrandom / 20);
   if (exhaustive) {
+    test_quire_all_pairs();
     test_all_pairs();
     test_all_floats();
     test_compare_all_pairs();

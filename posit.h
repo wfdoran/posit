@@ -133,6 +133,19 @@ posit16_t p16_fmm(posit16_t a, posit16_t b, posit16_t c);
 posit16_t p16_compoundn(posit16_t x, long long n);
 posit16_t p16_rootn(posit16_t x, long long n);
 
+/* 5.11 Functions involving quire value arguments */
+
+quire16_t p16_ptoq(posit16_t a);
+quire16_t p16_qneg(quire16_t q);
+quire16_t p16_qabs(quire16_t q);
+quire16_t p16_qadd(quire16_t q, posit16_t a);
+quire16_t p16_qsub(quire16_t q, posit16_t a);
+quire16_t p16_qaddq(quire16_t q, quire16_t t);
+quire16_t p16_qsubq(quire16_t q, quire16_t t);
+quire16_t p16_qmuladd(quire16_t q, posit16_t a, posit16_t b);
+quire16_t p16_qmulsub(quire16_t q, posit16_t a, posit16_t b);
+posit16_t p16_qtop(quire16_t q);
+
 /* Conversions between posit16 and IEEE 754 float/double (Section 6.5).
 
    float and double must be IEEE 754 binary32 and binary64; posit.c checks

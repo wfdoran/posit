@@ -40,13 +40,19 @@ This is an early, partial implementation. Implemented so far:
 | `p16_fmm(a, b, c)` | `fMM` (§5.7) | `a × b × c` with one rounding |
 | `p16_compoundn(x, n)` | `compound` (§5.8) | `(1 + x)ⁿ`, correctly rounded |
 | `p16_rootn(x, n)` | `rootn` (§5.8) | `x^(1/n)`, correctly rounded |
+| `p16_ptoq(a)` | `pToQ` (§5.11) | exact |
+| `p16_qneg(q)`, `p16_qabs(q)` | `qNegate`, `qAbs` (§5.11) | exact |
+| `p16_qadd(q, a)`, `p16_qsub(q, a)` | `qAddP`, `qSubP` (§5.11) | exact; NaR on overflow |
+| `p16_qaddq(q, t)`, `p16_qsubq(q, t)` | `qAddQ`, `qSubQ` (§5.11) | exact; NaR on overflow |
+| `p16_qmuladd(q, a, b)`, `p16_qmulsub(q, a, b)` | `qMulAdd`, `qMulSub` (§5.11) | exact; NaR on overflow |
+| `p16_qtop(q)` | `qToP` (§5.11) | correctly rounded |
 | `p16_to_float(a)` | conversion to `float` (§6.5) | exact |
 | `p16_to_double(a)` | conversion to `double` (§6.5) | exact |
 | `p16_from_float(x)` | conversion from `float` (§6.5) | correctly rounded |
 | `p16_from_double(x)` | conversion from `double` (§6.5) | correctly rounded |
 
-The rest of the 2022 standard is still to come: quire operations, and
-conversions to and from integers and other posit precisions.
+The rest of the 2022 standard is still to come: conversions to and from
+integers and decimal strings (§6.3, §6.4).
 The library is **not yet posit compliant**. Planned work outside the standard
 is listed in [TODO.md](TODO.md).
 
@@ -218,13 +224,43 @@ How they are computed:
   - Exact ties do happen for `compoundn`; for posit16 `rootn` they turn
     out to be impossible.
 
+## Quire
+
+The quire (§3.4, §5.11) is a 256-bit fixed-point accumulator. It holds
+sums of posit16 values and of products of two posit16 values exactly, so a
+dot product or a sum can be rounded once at the end with `p16_qtop`.
+
+```c
+quire16_t q = QUIRE16_ZERO;
+for (int i = 0; i < n; i++)
+    q = p16_qmuladd(q, x[i], y[i]);
+posit16_t dot = p16_qtop(q);  /* x . y, rounded once */
+```
+
+- **Layout.** `quire16_t` holds the 256-bit 2's complement integer as four
+  `uint64_t` limbs, least significant first. The value is that integer
+  times 2⁻¹¹² (minPos²), so 1.0 is bit 112. `QUIRE16_ZERO` and
+  `QUIRE16_NAR` are values to pass to functions. `QUIRE16_ZERO_INIT` and
+  `QUIRE16_NAR_INIT` are brace initializers for static variables, since no
+  integer type can hold a 256-bit constant.
+- **By value.** Quires are passed and returned by value (32 bytes), like
+  the standard's functions. Write `q = p16_qmuladd(q, a, b)` to
+  accumulate.
+- **Overflow.** Every operation is exact until the 256-bit integer
+  overflows. That takes at least 2³¹ − 1 products of maxPos with itself.
+  An overflow gives NaR, as §5.11 requires, and NaR stays NaR.
+- **NaR encoding.** NaR is the sign bit alone, which is also the bit
+  pattern of the most negative integer, -2²⁵⁵. So an exact result of
+  -2¹⁴³ is NaR too; the format has no other encoding for it.
+
 ## Building and testing
 
 ```sh
 make                  # builds libposit.a
 make test             # runs the unit tests (under a minute)
-make test-exhaustive  # all 2^32 operand pairs per operation, all 2^32 floats,
-                      # and all 2^32 comparison pairs (slow)
+make test-exhaustive  # all 2^32 operand pairs per operation, comparison
+                      # and single quire operation, and all 2^32 floats
+                      # (about an hour)
 make clean
 ```
 
@@ -268,7 +304,19 @@ with the standard's Section 4.1 algorithm. It covers:
   - `fmm`: 5,832 structured triples and 1,048,576 random triples;
   - `compoundn` and `rootn`: all 65,536 posits for each `n` from -64 to 64
     and 23 large or extreme `n`, plus 262,144 random `(x, n)` pairs;
-- known values for the §5.6–5.8 special cases.
+- known values for the §5.6–5.8 special cases;
+- the quire functions against a separate 288-bit reference in the test
+  file:
+  - `ptoq`, `qneg`, `qabs` and the `qtop` round trip on all 65,536 posits;
+  - single operations checked against `add`, `sub` and `mul` on 1,000,000
+    random pairs (all 2³² pairs with `make test-exhaustive`);
+  - 50,000 random sequences of all ten operations on two accumulators.
+    The quire is compared bit for bit after every step, along with its
+    `qtop` result. A quarter of the sequences start near the top of the
+    range and double often, so they reach overflow;
+  - known values for exact cancellation, rounding ties broken by bits far
+    below the kept bits, the largest quire value, and overflow at both
+    ends.
 
 `test/test_posit N` uses `N` random cases instead of 1,000,000.
 
@@ -282,8 +330,9 @@ round to nearest, ties to the encoding whose last bit is 0, with
 saturation at minPos and maxPos. This is equivalent to the standard's
 algorithm. The arithmetic, basic and comparison functions do no
 floating-point arithmetic, and the float and double conversions work on
-bit patterns. Only the elementary functions, `pow`, `atan2`, `atan2pi`,
-`compoundn` and `rootn` use floating point (see above).
+bit patterns. The quire functions work in 256-bit integer arithmetic. Only the
+elementary functions, `pow`, `atan2`, `atan2pi`, `compoundn` and `rootn`
+use floating point (see above).
 
 ## References
 

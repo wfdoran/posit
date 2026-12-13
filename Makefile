@@ -23,8 +23,9 @@ $(TEST_BIN): test/test_posit.c test/elementary_expected.inc \
 test: $(TEST_BIN)
 	./$(TEST_BIN)
 
-# Checks all 2^32 operand pairs for each arithmetic operation and for the
-# comparisons, and all 2^32 floats.  Takes a long time (tens of minutes).
+# Checks all 2^32 operand pairs for each arithmetic operation, for the
+# comparisons and for single quire operations, and all 2^32 floats.  Takes
+# a long time (about an hour).
 test-exhaustive: $(TEST_BIN)
 	./$(TEST_BIN) 0 --exhaustive
 

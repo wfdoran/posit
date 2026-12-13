@@ -1322,6 +1322,208 @@ posit16_t p16_rootn(posit16_t x, long long n)
   return c;
 }
 
+/* ---------- 5.11 Functions involving quire value arguments ---------- */
+
+/* See posit.h for the quire16_t layout: a 256-bit 2's complement integer,
+   least significant limb first, times 2^-112.  Every posit16 (a 12-bit
+   significand times 2^-56 .. 2^56) and every product of two posit16 values
+   (2^-112 .. 2^112) is an exact multiple of 2^-112 below 2^225, so
+   conversion and accumulation are exact.  The 31 carry-guard bits above
+   bit 224 absorb at least 2^31 - 1 maximal products before the integer
+   can overflow; an overflow gives NaR (Section 5.11).  The NaR pattern
+   (the sign bit alone) is also the most negative integer, -2^255, so an
+   exact result of -2^143 is NaR too: it has no other encoding.  */
+
+_Static_assert(sizeof(quire16_t) == 32, "quire16_t must be 4 x 64 bits");
+
+#define Q16_SIGN UINT64_C(0x8000000000000000)
+#define Q16_FRAC_BITS 112 /* value = integer * 2^-112 */
+
+static int q16_is_nar(quire16_t q)
+{
+  return q.v[3] == Q16_SIGN && (q.v[2] | q.v[1] | q.v[0]) == 0;
+}
+
+/* -q in 2's complement (the NaR pattern maps to itself).  */
+static quire16_t q16_negate(quire16_t q)
+{
+  quire16_t r;
+  uint64_t carry = 1;
+
+  for (int i = 0; i < 4; i++) {
+    r.v[i] = ~q.v[i] + carry;
+    carry = carry && r.v[i] == 0;
+  }
+  return r;
+}
+
+/* a + b; NaR on overflow.  Neither argument may be NaR.  */
+static quire16_t q16_add(quire16_t a, quire16_t b)
+{
+  quire16_t r;
+  uint64_t carry = 0;
+
+  for (int i = 0; i < 4; i++) {
+    uint64_t t = a.v[i] + carry;
+    carry = t < carry;
+    r.v[i] = t + b.v[i];
+    carry += r.v[i] < t;
+  }
+  /* Overflow: both operands have the same sign and the result does not. */
+  if ((((a.v[3] ^ r.v[3]) & (b.v[3] ^ r.v[3])) & Q16_SIGN) != 0)
+    return QUIRE16_NAR;
+  return r;
+}
+
+/* m * 2^s as a quire.  If s < 0, the bits shifted out must be zero, and
+   m * 2^s must be below 2^255.  */
+static quire16_t q16_shifted(uint64_t m, int s)
+{
+  quire16_t q = QUIRE16_ZERO_INIT;
+  int w, b;
+
+  if (s < 0) {
+    m >>= -s;
+    s = 0;
+  }
+  w = s / 64;
+  b = s % 64;
+  q.v[w] = m << b;
+  if (b != 0 && w < 3)
+    q.v[w + 1] = m >> (64 - b);
+  return q;
+}
+
+/* The exact quire value of a posit that is not NaR.  */
+static quire16_t q16_from_posit(uint16_t p)
+{
+  unpacked16 u;
+  quire16_t q;
+
+  if (p == POSIT16_ZERO_BITS)
+    return QUIRE16_ZERO;
+  u = decode16(p);
+  /* value = sig * 2^(scale - 31), so the integer is
+     sig * 2^(scale - 31 + 112), a shift of 25 .. 137.  */
+  q = q16_shifted(u.sig, u.scale - 31 + Q16_FRAC_BITS);
+  return u.sign ? q16_negate(q) : q;
+}
+
+/* The exact quire value of a * b, neither of them NaR.  */
+static quire16_t q16_product(uint16_t a, uint16_t b)
+{
+  unpacked16 ua, ub;
+  quire16_t q;
+
+  if (a == POSIT16_ZERO_BITS || b == POSIT16_ZERO_BITS)
+    return QUIRE16_ZERO;
+  ua = decode16(a);
+  ub = decode16(b);
+  /* The significands have at most 12 bits: sig >> 20 is exact.  value =
+     m * 2^(sa + sb - 22), so the integer is m * 2^(sa + sb + 90), a shift
+     of -22 .. 202.  For negative shifts the product is still a multiple
+     of 2^-112, so only zero bits are shifted out.  */
+  q = q16_shifted((uint64_t)(ua.sig >> 20) * (ub.sig >> 20),
+                  ua.scale + ub.scale - 22 + Q16_FRAC_BITS);
+  return ua.sign != ub.sign ? q16_negate(q) : q;
+}
+
+quire16_t p16_ptoq(posit16_t a)
+{
+  return a.v == POSIT16_NAR_BITS ? QUIRE16_NAR : q16_from_posit(a.v);
+}
+
+quire16_t p16_qneg(quire16_t q)
+{
+  return q16_negate(q); /* NaR stays NaR */
+}
+
+quire16_t p16_qabs(quire16_t q)
+{
+  return (q.v[3] & Q16_SIGN) ? q16_negate(q) : q; /* NaR stays NaR */
+}
+
+quire16_t p16_qadd(quire16_t q, posit16_t a)
+{
+  if (q16_is_nar(q) || a.v == POSIT16_NAR_BITS)
+    return QUIRE16_NAR;
+  return q16_add(q, q16_from_posit(a.v));
+}
+
+quire16_t p16_qsub(quire16_t q, posit16_t a)
+{
+  if (q16_is_nar(q) || a.v == POSIT16_NAR_BITS)
+    return QUIRE16_NAR;
+  return q16_add(q, q16_from_posit(negate_bits16(a.v)));
+}
+
+quire16_t p16_qaddq(quire16_t q, quire16_t t)
+{
+  if (q16_is_nar(q) || q16_is_nar(t))
+    return QUIRE16_NAR;
+  return q16_add(q, t);
+}
+
+quire16_t p16_qsubq(quire16_t q, quire16_t t)
+{
+  if (q16_is_nar(q) || q16_is_nar(t))
+    return QUIRE16_NAR;
+  return q16_add(q, q16_negate(t)); /* -t cannot overflow: t is not NaR */
+}
+
+quire16_t p16_qmuladd(quire16_t q, posit16_t a, posit16_t b)
+{
+  if (q16_is_nar(q) || a.v == POSIT16_NAR_BITS || b.v == POSIT16_NAR_BITS)
+    return QUIRE16_NAR;
+  return q16_add(q, q16_product(a.v, b.v));
+}
+
+quire16_t p16_qmulsub(quire16_t q, posit16_t a, posit16_t b)
+{
+  if (q16_is_nar(q) || a.v == POSIT16_NAR_BITS || b.v == POSIT16_NAR_BITS)
+    return QUIRE16_NAR;
+  return q16_add(q, q16_product(negate_bits16(a.v), b.v));
+}
+
+/* Rounds per Section 4.1: the top 63 bits of the magnitude become the
+   significand and everything below them the sticky bit.  */
+posit16_t p16_qtop(quire16_t q)
+{
+  posit16_t r;
+  int sign, i, top, shift, w, b, sticky = 0;
+  uint64_t sig;
+
+  if (q16_is_nar(q)) {
+    r.v = POSIT16_NAR_BITS;
+    return r;
+  }
+  sign = (q.v[3] & Q16_SIGN) != 0;
+  if (sign)
+    q = q16_negate(q); /* below 2^255, since q is not NaR */
+  for (i = 3; i >= 0 && q.v[i] == 0; i--)
+    continue;
+  if (i < 0) {
+    r.v = POSIT16_ZERO_BITS;
+    return r;
+  }
+  top = 64 * i + 63 - clz64(q.v[i]); /* index of the leading 1 */
+  shift = top - 62; /* bit that lands at bit 0 of sig */
+  if (shift <= 0) {
+    sig = q.v[0] << -shift;
+  } else {
+    w = shift / 64;
+    b = shift % 64;
+    sig = q.v[w] >> b;
+    if (b != 0 && w < 3)
+      sig |= q.v[w + 1] << (64 - b);
+    sticky = b != 0 && (q.v[w] & ((UINT64_C(1) << b) - 1)) != 0;
+    for (int j = 0; j < w; j++)
+      sticky |= q.v[j] != 0;
+  }
+  r.v = encode16(sign, top - Q16_FRAC_BITS, sig, sticky);
+  return r;
+}
+
 /* ---------- Conversions to and from IEEE 754 float and double ---------- */
 
 #define FLOAT_QNAN_BITS UINT32_C(0x7FC00000)
