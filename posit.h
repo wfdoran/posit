@@ -10,6 +10,14 @@ typedef struct {
   uint16_t v;
 } posit16_t;
 
+/* The quire16 format (Section 3.4): a 256-bit 2's complement integer
+   times 2^-112.  Limbs are least significant first: v[0] holds bits 0-63,
+   and the sign bit is bit 63 of v[3].  1.0 is bit 112 (bit 48 of v[1]).
+   NaR is the sign bit alone.  */
+typedef struct {
+  uint64_t v[4];
+} quire16_t;
+
 #define POSIT16_NAR_BITS    (UINT16_C(0x8000))
 #define POSIT16_ZERO_BITS   (UINT16_C(0x0000))
 #define POSIT16_ONE_BITS    (UINT16_C(0x4000))
@@ -21,6 +29,15 @@ typedef struct {
 #define POSIT16_ONE    ((posit16_t) {.v = POSIT16_ONE_BITS})
 #define POSIT16_MAXPOS ((posit16_t) {.v = POSIT16_MAXPOS_BITS})
 #define POSIT16_MINPOS ((posit16_t) {.v = POSIT16_MINPOS_BITS})
+
+/* No integer type holds 256 bits, so instead of *_BITS constants the quire
+   constants come as brace initializers, for static initialization...  */
+#define QUIRE16_ZERO_INIT {.v = {0, 0, 0, 0}}
+#define QUIRE16_NAR_INIT  {.v = {0, 0, 0, UINT64_C(0x8000000000000000)}}
+
+/* ...and as quire16_t compound literals, for passing to functions.  */
+#define QUIRE16_ZERO ((quire16_t) QUIRE16_ZERO_INIT)
+#define QUIRE16_NAR  ((quire16_t) QUIRE16_NAR_INIT)
 
 /* 5.2 Basic functions of one posit value argument. */
 
