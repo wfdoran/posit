@@ -24,46 +24,47 @@ typedef struct {
 
 /* 5.2 Basic functions of one posit value argument. */
 
-posit16_t pneg16(posit16_t x);
+posit16_t p16_neg(posit16_t x);
 
-posit16_t pabs16(posit16_t x);
+posit16_t p16_abs(posit16_t x);
 
-posit16_t psign16(posit16_t x);
+posit16_t p16_sign(posit16_t x);
 
-posit16_t pnearest16(posit16_t x);
+posit16_t p16_nearest(posit16_t x);
 
-posit16_t pceil16(posit16_t x);
+posit16_t p16_ceil(posit16_t x);
 
-posit16_t pfloor16(posit16_t x);
+posit16_t p16_floor(posit16_t x);
 
-posit16_t pnext16(posit16_t x);
+posit16_t p16_next(posit16_t x);
 
-posit16_t pprior16(posit16_t x);
+posit16_t p16_prior(posit16_t x);
 
 /* 5.3 Comparison functions of two posit value arguments. */
 
-bool pcmpeq16(posit16_t a, posit16_t b);
+bool p16_cmpeq(posit16_t a, posit16_t b);
 
-bool pcmpneq16(posit16_t a, posit16_t b);
+bool p16_cmpneq(posit16_t a, posit16_t b);
 
-bool pcmpgt16(posit16_t a, posit16_t b);
+bool p16_cmpgt(posit16_t a, posit16_t b);
 
-bool pcmpge16(posit16_t a, posit16_t b);
+bool p16_cmpge(posit16_t a, posit16_t b);
 
-bool pcmplt16(posit16_t a, posit16_t b);
+bool p16_cmplt(posit16_t a, posit16_t b);
 
-bool pcmple16(posit16_t a, posit16_t b);
+bool p16_cmple(posit16_t a, posit16_t b);
 
 
 /* 5.4 Arithmetic functions of two posit value arguments. */
 
-posit16_t padd16(posit16_t a, posit16_t b);
+posit16_t p16_add(posit16_t a, posit16_t b);
 
-posit16_t psub16(posit16_t a, posit16_t b);
+posit16_t p16_sub(posit16_t a, posit16_t b);
 
-posit16_t pmul16(posit16_t a, posit16_t b);
+posit16_t p16_mul(posit16_t a, posit16_t b);
 
-posit16_t pdiv16(posit16_t a, posit16_t b);
+posit16_t p16_div(posit16_t a, posit16_t b);
+
 
 /* Conversions between posit16 and IEEE 754 float/double (Section 6.5).
 
@@ -73,23 +74,23 @@ posit16_t pdiv16(posit16_t a, posit16_t b);
    flush-to-zero or denormals-are-zero) and raise no floating-point
    exceptions.
 
-   ptof16, ptod16: every posit16 value is exactly representable as a float
-   and as a double, so these never round.  Zero gives +0.0.  NaR gives the
-   positive quiet NaN with an all-zero payload (0x7FC00000 and
-   0x7FF8000000000000).
+   p16_to_float, p16_to_double: every posit16 value is exactly
+   representable as a float and as a double, so these never round.  Zero
+   gives +0.0.  NaR gives the positive quiet NaN with an all-zero payload
+   (0x7FC00000 and 0x7FF8000000000000).
 
-   ftop16, dtop16: +0.0 and -0.0 give zero.  Infinities and every NaN
-   (quiet or signaling, any sign or payload) give NaR.  Other values are
-   rounded per Section 4.1.  Values beyond maxPos saturate to +-maxPos and
-   nonzero values below minPos (including all subnormals) to +-minPos;
-   they never become NaR or zero.  */
-float ptof16(posit16_t a);
+   p16_from_float, p16_from_double: +0.0 and -0.0 give zero.  Infinities
+   and every NaN (quiet or signaling, any sign or payload) give NaR.  Other
+   values are rounded per Section 4.1.  Values beyond maxPos saturate to
+   +-maxPos and nonzero values below minPos (including all subnormals) to
+   +-minPos; they never become NaR or zero.  */
+float p16_to_float(posit16_t a);
 
-double ptod16(posit16_t a);
+double p16_to_double(posit16_t a);
 
-posit16_t ftop16(float x);
+posit16_t p16_from_float(float x);
 
-posit16_t dtop16(double x);
+posit16_t p16_from_double(double x);
 
 
 #endif

@@ -14,28 +14,28 @@ This is an early, partial implementation. Implemented so far:
 
 | Function | Standard name | Notes |
 |---|---|---|
-| `pneg16(x)` | `negate` | exact |
-| `pabs16(x)` | `abs` | exact |
-| `psign16(x)` | `sign` | 1, -1 or 0 as a posit; `sign(NaR)` is NaR |
-| `pnearest16(x)` | `nearestInt` | ties to the even integer |
-| `pceil16(x)` | `ceil` | |
-| `pfloor16(x)` | `floor` | |
-| `pnext16(x)` | `next` | wraps: `next(maxPos)` is NaR, `next(NaR)` is -maxPos |
-| `pprior16(x)` | `prior` | wraps: `prior(-maxPos)` is NaR, `prior(NaR)` is maxPos |
-| `pcmpeq16(a, b)` | `compareEqual` | `NaR == NaR` is true |
-| `pcmpneq16(a, b)` | `compareNotEqual` | |
-| `pcmpgt16(a, b)` | `compareGreater` | |
-| `pcmpge16(a, b)` | `compareGreaterEqual` | |
-| `pcmplt16(a, b)` | `compareLess` | NaR is less than every real posit |
-| `pcmple16(a, b)` | `compareLessEqual` | |
-| `padd16(a, b)` | `addition` | correctly rounded |
-| `psub16(a, b)` | `subtraction` | correctly rounded |
-| `pmul16(a, b)` | `multiplication` | correctly rounded |
-| `pdiv16(a, b)` | `division` | correctly rounded; `x / 0` is NaR |
-| `ptof16(a)` | conversion to `float` (§6.5) | exact |
-| `ptod16(a)` | conversion to `double` (§6.5) | exact |
-| `ftop16(x)` | conversion from `float` (§6.5) | correctly rounded |
-| `dtop16(x)` | conversion from `double` (§6.5) | correctly rounded |
+| `p16_neg(x)` | `negate` | exact |
+| `p16_abs(x)` | `abs` | exact |
+| `p16_sign(x)` | `sign` | 1, -1 or 0 as a posit; `sign(NaR)` is NaR |
+| `p16_nearest(x)` | `nearestInt` | ties to the even integer |
+| `p16_ceil(x)` | `ceil` | |
+| `p16_floor(x)` | `floor` | |
+| `p16_next(x)` | `next` | wraps: `next(maxPos)` is NaR, `next(NaR)` is -maxPos |
+| `p16_prior(x)` | `prior` | wraps: `prior(-maxPos)` is NaR, `prior(NaR)` is maxPos |
+| `p16_cmpeq(a, b)` | `compareEqual` | `NaR == NaR` is true |
+| `p16_cmpneq(a, b)` | `compareNotEqual` | |
+| `p16_cmpgt(a, b)` | `compareGreater` | |
+| `p16_cmpge(a, b)` | `compareGreaterEqual` | |
+| `p16_cmplt(a, b)` | `compareLess` | NaR is less than every real posit |
+| `p16_cmple(a, b)` | `compareLessEqual` | |
+| `p16_add(a, b)` | `addition` | correctly rounded |
+| `p16_sub(a, b)` | `subtraction` | correctly rounded |
+| `p16_mul(a, b)` | `multiplication` | correctly rounded |
+| `p16_div(a, b)` | `division` | correctly rounded; `x / 0` is NaR |
+| `p16_to_float(a)` | conversion to `float` (§6.5) | exact |
+| `p16_to_double(a)` | conversion to `double` (§6.5) | exact |
+| `p16_from_float(x)` | conversion from `float` (§6.5) | correctly rounded |
+| `p16_from_double(x)` | conversion from `double` (§6.5) | correctly rounded |
 
 The rest of the 2022 standard is still to come: the elementary functions, quire operations, and conversions to and from integers and other posit precisions.
 The library is **not yet posit compliant**. Planned work outside the standard
@@ -62,8 +62,8 @@ choices the standard leaves open are listed under
 ```c
 #include "posit.h"
 
-posit16_t two = padd16(POSIT16_ONE, POSIT16_ONE);   /* bits 0x4800 */
-posit16_t x   = pdiv16(POSIT16_ONE, POSIT16_ZERO);  /* NaR */
+posit16_t two = p16_add(POSIT16_ONE, POSIT16_ONE);  /* bits 0x4800 */
+posit16_t x   = p16_div(POSIT16_ONE, POSIT16_ZERO); /* NaR */
 
 if (x.v == POSIT16_NAR_BITS) {
     /* ... */
@@ -88,10 +88,10 @@ open, and this library settles them as follows.
 
 - **Exactness.** Every posit16 value (at most 12 significant bits, scale
   within ±56) is exactly representable as a `float` and as a `double`. So
-  `ptof16` and `ptod16` never round, and the standard's "per the float
-  rounding mode in use" never applies. Wider posit formats will need a
-  decision here; posit32 has up to 28 significant bits, which do not fit in a
-  `float`.
+  `p16_to_float` and `p16_to_double` never round, and the standard's "per
+  the float rounding mode in use" never applies. Wider posit formats will
+  need a decision here; posit32 has up to 28 significant bits, which do not
+  fit in a `float`.
 - **Which NaN.** The standard says NaR converts to "quiet NaN" but not which
   one. This library returns the positive quiet NaN with an all-zero payload
   (`0x7FC00000` for float, `0x7FF8000000000000` for double).
@@ -104,8 +104,8 @@ open, and this library settles them as follows.
   binary64. `posit.c` checks this with `_Static_assert` and will not compile
   otherwise.
 - **Out-of-range values** follow Section 4.1, which can be surprising:
-  `dtop16(1e300)` is maxPos and `dtop16(1e-300)` is minPos. Only infinities
-  and NaNs give NaR, and only ±0.0 gives zero. All float and double
+  `p16_from_double(1e300)` is maxPos and `p16_from_double(1e-300)` is
+  minPos. Only infinities and NaNs give NaR, and only ±0.0 gives zero. All float and double
   subnormals are below minPos, so they become ±minPos.
 - **Other float types.** Section 6.5 covers "the IEEE Std 754 float formats
   supported in the computing environment". This library reads that as the

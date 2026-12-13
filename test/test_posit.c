@@ -124,7 +124,7 @@ static uint16_t ref_round(double x)
 }
 
 enum op { OP_ADD, OP_SUB, OP_MUL, OP_DIV };
-static const char *op_name[] = { "padd16", "psub16", "pmul16", "pdiv16" };
+static const char *op_name[] = { "p16_add", "p16_sub", "p16_mul", "p16_div" };
 
 static uint16_t ref_op(enum op op, uint16_t a, uint16_t b)
 {
@@ -151,10 +151,10 @@ static uint16_t run_op(enum op op, uint16_t a, uint16_t b)
 {
   posit16_t pa = { .v = a }, pb = { .v = b }, c = { .v = 0 };
   switch (op) {
-  case OP_ADD: c = padd16(pa, pb); break;
-  case OP_SUB: c = psub16(pa, pb); break;
-  case OP_MUL: c = pmul16(pa, pb); break;
-  case OP_DIV: c = pdiv16(pa, pb); break;
+  case OP_ADD: c = p16_add(pa, pb); break;
+  case OP_SUB: c = p16_sub(pa, pb); break;
+  case OP_MUL: c = p16_mul(pa, pb); break;
+  case OP_DIV: c = p16_div(pa, pb); break;
   }
   return c.v;
 }
@@ -424,47 +424,48 @@ static uint16_t ref_from_double(double x)
 
 static void check_dtop(double x)
 {
-  uint16_t got = dtop16(x).v, want = ref_from_double(x);
+  uint16_t got = p16_from_double(x).v, want = ref_from_double(x);
   checks++;
   if (got != want) {
     failures++;
     if (failures <= MAX_REPORTED)
-      printf("  FAIL dtop16(%a [0x%016llX]) = 0x%04X, expected 0x%04X\n", x,
-             (unsigned long long)dbits(x), got, want);
+      printf("  FAIL p16_from_double(%a [0x%016llX]) = 0x%04X, "
+             "expected 0x%04X\n",
+             x, (unsigned long long)dbits(x), got, want);
   }
 }
 
 static void check_ftop(float x)
 {
   /* float -> double is exact, so the double reference applies.  */
-  uint16_t got = ftop16(x).v, want = ref_from_double((double)x);
+  uint16_t got = p16_from_float(x).v, want = ref_from_double((double)x);
   checks++;
   if (got != want) {
     failures++;
     if (failures <= MAX_REPORTED)
-      printf("  FAIL ftop16(%a [0x%08lX]) = 0x%04X, expected 0x%04X\n",
+      printf("  FAIL p16_from_float(%a [0x%08lX]) = 0x%04X, expected 0x%04X\n",
              (double)x, (unsigned long)fbits(x), got, want);
   }
 }
 
 static void expect_dtop(uint64_t xbits, uint16_t want)
 {
-  uint16_t got = dtop16(dfrom(xbits)).v;
+  uint16_t got = p16_from_double(dfrom(xbits)).v;
   checks++;
   if (got != want) {
     failures++;
-    printf("  FAIL dtop16(0x%016llX) = 0x%04X, expected 0x%04X\n",
+    printf("  FAIL p16_from_double(0x%016llX) = 0x%04X, expected 0x%04X\n",
            (unsigned long long)xbits, got, want);
   }
 }
 
 static void expect_ftop(uint32_t xbits, uint16_t want)
 {
-  uint16_t got = ftop16(ffrom(xbits)).v;
+  uint16_t got = p16_from_float(ffrom(xbits)).v;
   checks++;
   if (got != want) {
     failures++;
-    printf("  FAIL ftop16(0x%08lX) = 0x%04X, expected 0x%04X\n",
+    printf("  FAIL p16_from_float(0x%08lX) = 0x%04X, expected 0x%04X\n",
            (unsigned long)xbits, got, want);
   }
 }
@@ -482,28 +483,31 @@ static void check_true(int ok, const char *what, uint16_t p)
 /* posit -> float/double for every posit, plus round trips.  */
 static void test_to_ieee(void)
 {
-  section("ptof16, ptod16 (all posits)");
+  section("p16_to_float, p16_to_double (all posits)");
   for (uint32_t i = 0; i < 0x10000; i++) {
     uint16_t p = (uint16_t)i;
     posit16_t a = { .v = p };
-    float f = ptof16(a);
-    double d = ptod16(a);
+    float f = p16_to_float(a);
+    double d = p16_to_double(a);
 
     if (p == POSIT16_NAR_BITS) {
-      check_true(fbits(f) == UINT32_C(0x7FC00000), "ptof16(NaR) bits", p);
-      check_true(dbits(d) == UINT64_C(0x7FF8000000000000), "ptod16(NaR) bits",
+      check_true(fbits(f) == UINT32_C(0x7FC00000), "p16_to_float(NaR) bits",
                  p);
+      check_true(dbits(d) == UINT64_C(0x7FF8000000000000),
+                 "p16_to_double(NaR) bits", p);
     } else {
       double want = (p & 0x8000) ? -pos_val[(uint16_t)(0u - p)] : pos_val[p];
-      check_true((double)f == want, "ptof16 value", p);
-      check_true(d == want, "ptod16 value", p);
+      check_true((double)f == want, "p16_to_float value", p);
+      check_true(d == want, "p16_to_double value", p);
       if (p == POSIT16_ZERO_BITS) {
-        check_true(fbits(f) == 0, "ptof16(0) is +0.0", p);
-        check_true(dbits(d) == 0, "ptod16(0) is +0.0", p);
+        check_true(fbits(f) == 0, "p16_to_float(0) is +0.0", p);
+        check_true(dbits(d) == 0, "p16_to_double(0) is +0.0", p);
       }
     }
-    check_true(ftop16(f).v == p, "ftop16(ptof16(p)) == p", p);
-    check_true(dtop16(d).v == p, "dtop16(ptod16(p)) == p", p);
+    check_true(p16_from_float(f).v == p,
+               "p16_from_float(p16_to_float(p)) == p", p);
+    check_true(p16_from_double(d).v == p,
+               "p16_from_double(p16_to_double(p)) == p", p);
   }
 }
 
@@ -512,7 +516,7 @@ static void test_from_ieee_known(void)
   const uint16_t NAR = POSIT16_NAR_BITS, ZERO = POSIT16_ZERO_BITS,
                  MAXP = POSIT16_MAXPOS_BITS, MINP = POSIT16_MINPOS_BITS;
 
-  section("ftop16, dtop16 known values");
+  section("p16_from_float, p16_from_double known values");
   expect_dtop(dbits(1.0), POSIT16_ONE_BITS);
   expect_dtop(dbits(-1.0), 0xC000);
   expect_dtop(UINT64_C(0x0000000000000000), ZERO);     /* +0 */
@@ -554,7 +558,7 @@ static void test_from_ieee_known(void)
    most 14 significant bits, so they are exact in float as well.  */
 static void test_from_ieee_boundaries(void)
 {
-  section("ftop16, dtop16 at every posit and midpoint");
+  section("p16_from_float, p16_from_double at every posit and midpoint");
   for (uint32_t u = 1; u < 0x8000; u++) {
     double pts[2];
     int npts = 0;
@@ -581,7 +585,7 @@ static void test_from_ieee_boundaries(void)
 
 static void test_from_ieee_random(long n)
 {
-  printf("ftop16, dtop16 random (%ld each)\n", n);
+  printf("p16_from_float, p16_from_double random (%ld each)\n", n);
   for (long i = 0; i < n; i++) {
     uint64_t r = rng_next();
     /* Half fully random bit patterns, half with exponents near the posit16
@@ -602,7 +606,7 @@ static void test_from_ieee_random(long n)
 static void test_all_floats(void)
 {
   long before = failures;
-  printf("all 2^32 floats: ftop16 ...");
+  printf("all 2^32 floats: p16_from_float ...");
   fflush(stdout);
   for (uint64_t b = 0; b <= UINT32_MAX; b++)
     check_ftop(ffrom((uint32_t)b));
@@ -643,22 +647,22 @@ static void by_value_init(void)
 enum fn1 {
   F_NEG, F_ABS, F_SIGN, F_NEAREST, F_CEIL, F_FLOOR, F_NEXT, F_PRIOR, F_COUNT
 };
-static const char *fn1_name[] = { "pneg16",   "pabs16",  "psign16",
-                                  "pnearest16", "pceil16", "pfloor16",
-                                  "pnext16",  "pprior16" };
+static const char *fn1_name[] = { "p16_neg",     "p16_abs",  "p16_sign",
+                                  "p16_nearest", "p16_ceil", "p16_floor",
+                                  "p16_next",    "p16_prior" };
 
 static uint16_t run_fn1(enum fn1 f, uint16_t a)
 {
   posit16_t x = { .v = a }, c = { .v = 0 };
   switch (f) {
-  case F_NEG: c = pneg16(x); break;
-  case F_ABS: c = pabs16(x); break;
-  case F_SIGN: c = psign16(x); break;
-  case F_NEAREST: c = pnearest16(x); break;
-  case F_CEIL: c = pceil16(x); break;
-  case F_FLOOR: c = pfloor16(x); break;
-  case F_NEXT: c = pnext16(x); break;
-  case F_PRIOR: c = pprior16(x); break;
+  case F_NEG: c = p16_neg(x); break;
+  case F_ABS: c = p16_abs(x); break;
+  case F_SIGN: c = p16_sign(x); break;
+  case F_NEAREST: c = p16_nearest(x); break;
+  case F_CEIL: c = p16_ceil(x); break;
+  case F_FLOOR: c = p16_floor(x); break;
+  case F_NEXT: c = p16_next(x); break;
+  case F_PRIOR: c = p16_prior(x); break;
   case F_COUNT: break;
   }
   return c.v;
@@ -795,12 +799,12 @@ static void check_compare(uint16_t a, uint16_t b)
   posit16_t pa = { .v = a }, pb = { .v = b };
   int ra = ref_rank(a), rb = ref_rank(b);
   struct { const char *name; bool got, want; } r[] = {
-    { "pcmpeq16", pcmpeq16(pa, pb), ra == rb },
-    { "pcmpneq16", pcmpneq16(pa, pb), ra != rb },
-    { "pcmpgt16", pcmpgt16(pa, pb), ra > rb },
-    { "pcmpge16", pcmpge16(pa, pb), ra >= rb },
-    { "pcmplt16", pcmplt16(pa, pb), ra < rb },
-    { "pcmple16", pcmple16(pa, pb), ra <= rb },
+    { "p16_cmpeq", p16_cmpeq(pa, pb), ra == rb },
+    { "p16_cmpneq", p16_cmpneq(pa, pb), ra != rb },
+    { "p16_cmpgt", p16_cmpgt(pa, pb), ra > rb },
+    { "p16_cmpge", p16_cmpge(pa, pb), ra >= rb },
+    { "p16_cmplt", p16_cmplt(pa, pb), ra < rb },
+    { "p16_cmple", p16_cmple(pa, pb), ra <= rb },
   };
   for (size_t i = 0; i < sizeof r / sizeof r[0]; i++) {
     checks++;
@@ -830,21 +834,21 @@ static void test_compare(long n)
                   M_MINP = { .v = 0xFFFF };
 
   section("comparisons known values");
-  expect_cmp("NaR == NaR", pcmpeq16(NAR, NAR), true);   /* Section 5.1 */
-  expect_cmp("NaR != NaR", pcmpneq16(NAR, NAR), false);
-  expect_cmp("NaR < -maxPos", pcmplt16(NAR, M_MAXP), true);
-  expect_cmp("NaR <= NaR", pcmple16(NAR, NAR), true);
-  expect_cmp("NaR > 0", pcmpgt16(NAR, ZERO), false);
-  expect_cmp("NaR >= NaR", pcmpge16(NAR, NAR), true);
-  expect_cmp("maxPos > NaR", pcmpgt16(MAXP, NAR), true);
-  expect_cmp("-1 < 1", pcmplt16(M_ONE, ONE), true);
-  expect_cmp("-minPos < 0", pcmplt16(M_MINP, ZERO), true);
-  expect_cmp("0 < minPos", pcmplt16(ZERO, MINP), true);
-  expect_cmp("-maxPos < -1", pcmplt16(M_MAXP, M_ONE), true);
-  expect_cmp("1 >= 1", pcmpge16(ONE, ONE), true);
-  expect_cmp("1 > 1", pcmpgt16(ONE, ONE), false);
-  expect_cmp("1 == 1", pcmpeq16(ONE, ONE), true);
-  expect_cmp("1 != -1", pcmpneq16(ONE, M_ONE), true);
+  expect_cmp("NaR == NaR", p16_cmpeq(NAR, NAR), true);   /* Section 5.1 */
+  expect_cmp("NaR != NaR", p16_cmpneq(NAR, NAR), false);
+  expect_cmp("NaR < -maxPos", p16_cmplt(NAR, M_MAXP), true);
+  expect_cmp("NaR <= NaR", p16_cmple(NAR, NAR), true);
+  expect_cmp("NaR > 0", p16_cmpgt(NAR, ZERO), false);
+  expect_cmp("NaR >= NaR", p16_cmpge(NAR, NAR), true);
+  expect_cmp("maxPos > NaR", p16_cmpgt(MAXP, NAR), true);
+  expect_cmp("-1 < 1", p16_cmplt(M_ONE, ONE), true);
+  expect_cmp("-minPos < 0", p16_cmplt(M_MINP, ZERO), true);
+  expect_cmp("0 < minPos", p16_cmplt(ZERO, MINP), true);
+  expect_cmp("-maxPos < -1", p16_cmplt(M_MAXP, M_ONE), true);
+  expect_cmp("1 >= 1", p16_cmpge(ONE, ONE), true);
+  expect_cmp("1 > 1", p16_cmpgt(ONE, ONE), false);
+  expect_cmp("1 == 1", p16_cmpeq(ONE, ONE), true);
+  expect_cmp("1 != -1", p16_cmpneq(ONE, M_ONE), true);
 
   section("comparisons: each posit against neighbours and specials");
   for (uint32_t i = 0; i < 0x10000; i++) {

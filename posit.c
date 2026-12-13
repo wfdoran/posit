@@ -147,21 +147,21 @@ static uint16_t encode16(int sign, int scale, uint64_t sig, int sticky)
 
 /* ---------- 5.2 Basic functions of one posit value argument ---------- */
 
-posit16_t pneg16(posit16_t x)
+posit16_t p16_neg(posit16_t x)
 {
   /* 2's complement; leaves 0 and NaR unchanged.  */
   posit16_t c = { .v = negate_bits16(x.v) };
   return c;
 }
 
-posit16_t pabs16(posit16_t x)
+posit16_t p16_abs(posit16_t x)
 {
   /* NaR is its own negation, so it stays NaR.  */
   posit16_t c = { .v = (x.v & 0x8000) ? negate_bits16(x.v) : x.v };
   return c;
 }
 
-posit16_t psign16(posit16_t x)
+posit16_t p16_sign(posit16_t x)
 {
   posit16_t c;
 
@@ -225,19 +225,19 @@ static uint16_t round_int16(uint16_t x, enum round_int_mode mode)
   return encode16(u.sign, top, (uint64_t)n << (62 - top), 0);
 }
 
-posit16_t pnearest16(posit16_t x)
+posit16_t p16_nearest(posit16_t x)
 {
   posit16_t c = { .v = round_int16(x.v, RI_NEAREST) };
   return c;
 }
 
-posit16_t pceil16(posit16_t x)
+posit16_t p16_ceil(posit16_t x)
 {
   posit16_t c = { .v = round_int16(x.v, RI_CEIL) };
   return c;
 }
 
-posit16_t pfloor16(posit16_t x)
+posit16_t p16_floor(posit16_t x)
 {
   posit16_t c = { .v = round_int16(x.v, RI_FLOOR) };
   return c;
@@ -246,13 +246,13 @@ posit16_t pfloor16(posit16_t x)
 /* next and prior step through the representations as bit strings,
    wrapping around: next(maxPos) is NaR and next(NaR) is -maxPos.  They are
    the only functions that do not map NaR to NaR (Section 5.1).  */
-posit16_t pnext16(posit16_t x)
+posit16_t p16_next(posit16_t x)
 {
   posit16_t c = { .v = (uint16_t)(x.v + 1u) };
   return c;
 }
 
-posit16_t pprior16(posit16_t x)
+posit16_t p16_prior(posit16_t x)
 {
   posit16_t c = { .v = (uint16_t)(x.v - 1u) };
   return c;
@@ -270,32 +270,32 @@ static unsigned order_key16(posit16_t x)
   return (unsigned)(x.v ^ 0x8000u);
 }
 
-bool pcmpeq16(posit16_t a, posit16_t b)
+bool p16_cmpeq(posit16_t a, posit16_t b)
 {
   return a.v == b.v;
 }
 
-bool pcmpneq16(posit16_t a, posit16_t b)
+bool p16_cmpneq(posit16_t a, posit16_t b)
 {
   return a.v != b.v;
 }
 
-bool pcmpgt16(posit16_t a, posit16_t b)
+bool p16_cmpgt(posit16_t a, posit16_t b)
 {
   return order_key16(a) > order_key16(b);
 }
 
-bool pcmpge16(posit16_t a, posit16_t b)
+bool p16_cmpge(posit16_t a, posit16_t b)
 {
   return order_key16(a) >= order_key16(b);
 }
 
-bool pcmplt16(posit16_t a, posit16_t b)
+bool p16_cmplt(posit16_t a, posit16_t b)
 {
   return order_key16(a) < order_key16(b);
 }
 
-bool pcmple16(posit16_t a, posit16_t b)
+bool p16_cmple(posit16_t a, posit16_t b)
 {
   return order_key16(a) <= order_key16(b);
 }
@@ -362,20 +362,20 @@ static uint16_t add_bits16(uint16_t a, uint16_t b)
   return encode16(big.sign, scale, sig, sticky);
 }
 
-posit16_t padd16(posit16_t a, posit16_t b)
+posit16_t p16_add(posit16_t a, posit16_t b)
 {
   posit16_t c = { .v = add_bits16(a.v, b.v) };
   return c;
 }
 
-posit16_t psub16(posit16_t a, posit16_t b)
+posit16_t p16_sub(posit16_t a, posit16_t b)
 {
   /* Negation is exact and maps NaR to NaR and 0 to 0.  */
   posit16_t c = { .v = add_bits16(a.v, negate_bits16(b.v)) };
   return c;
 }
 
-posit16_t pmul16(posit16_t a, posit16_t b)
+posit16_t p16_mul(posit16_t a, posit16_t b)
 {
   posit16_t c;
   unpacked16 ua, ub;
@@ -404,7 +404,7 @@ posit16_t pmul16(posit16_t a, posit16_t b)
   return c;
 }
 
-posit16_t pdiv16(posit16_t a, posit16_t b)
+posit16_t p16_div(posit16_t a, posit16_t b)
 {
   posit16_t c;
   unpacked16 ua, ub;
@@ -445,7 +445,7 @@ posit16_t pdiv16(posit16_t a, posit16_t b)
 /* posit16 has at most 11 fraction bits and scales in [-56, 56], well inside
    the normal range of both float (8 bits of exponent) and double, so these
    conversions are exact.  */
-float ptof16(posit16_t a)
+float p16_to_float(posit16_t a)
 {
   uint32_t bits;
   float f;
@@ -465,7 +465,7 @@ float ptof16(posit16_t a)
   return f;
 }
 
-double ptod16(posit16_t a)
+double p16_to_double(posit16_t a)
 {
   uint64_t bits;
   double d;
@@ -483,7 +483,7 @@ double ptod16(posit16_t a)
   return d;
 }
 
-posit16_t ftop16(float x)
+posit16_t p16_from_float(float x)
 {
   posit16_t c;
   uint32_t bits, mant;
@@ -518,7 +518,7 @@ posit16_t ftop16(float x)
   return c;
 }
 
-posit16_t dtop16(double x)
+posit16_t p16_from_double(double x)
 {
   posit16_t c;
   uint64_t bits, mant, sig;

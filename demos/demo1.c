@@ -17,11 +17,11 @@ int main(void) {
     float y = gen_random();
     float z = x + y;
 
-    posit16_t xx = ftop16(x);
-    posit16_t yy = ftop16(y);
-    posit16_t zz = padd16(xx, yy);
+    posit16_t xx = p16_from_float(x);
+    posit16_t yy = p16_from_float(y);
+    posit16_t zz = p16_add(xx, yy);
     
-    float zzz = ptof16(zz);
+    float zzz = p16_to_float(zz);
     float diff = z - zzz;
 
     printf("%20.12f %20.12f %20.12f\n", x, y, diff);
