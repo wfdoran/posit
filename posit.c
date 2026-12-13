@@ -12,6 +12,7 @@
 #include "posit.h"
 
 #include <float.h>
+#include <math.h>
 #include <string.h>
 
 /* The float/double conversions read and write IEEE 754 bit patterns.  */
@@ -436,6 +437,222 @@ posit16_t p16_div(posit16_t a, posit16_t b)
   c.v = encode16(ua.sign ^ ub.sign, scale, sig, (num % ub.sig) != 0);
   return c;
 }
+
+/* ---------- 5.5 Elementary functions of one posit value argument ----------
+
+   Each function evaluates a double approximation with the C math library
+   and rounds it to posit16 with p16_from_double.  Rounding twice gives the
+   correctly rounded result unless the exact value lies within the double's
+   error of a posit16 rounding midpoint.  tools/gen_elementary.py found,
+   with 320-bit MPFR arithmetic, every input whose exact result is within a
+   relative distance of 2^-40 of a midpoint (12 inputs in all, mostly exact
+   ties such as 2^54 and 10^4).  Those come from the tables in
+   posit16_elementary.inc.  Everything else is correctly rounded provided
+   the double approximation is within 2^-41 of the exact value (relative),
+   that is, about 2000 ulps.  The kernels below lose at most a few ulps on
+   top of the math library's own error.
+
+   Kernels return NAN where the result is NaR, never an infinity: log(0) and
+   similar poles are caught before calling the math library.  An infinity
+   from the math library means the exact result overflowed double, so it
+   rounds to +-maxPos.  */
+
+#include "posit16_elementary.inc"
+
+/* Correctly rounded double values of pi, ln 2 and ln 10.  M_PI and friends
+   are POSIX, not ISO C.  */
+#define PI_D 0x1.921fb54442d18p+1
+#define LN2_D 0x1.62e42fefa39efp-1
+#define LN10_D 0x1.26bb1bbb55516p+1
+
+static int hard_lookup16(const uint16_t (*tab)[2], int n, uint16_t x,
+                         uint16_t *result)
+{
+  int lo = 0, hi = n - 1;
+
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2;
+    if (tab[mid][0] == x) {
+      *result = tab[mid][1];
+      return 1;
+    }
+    if (tab[mid][0] < x)
+      lo = mid + 1;
+    else
+      hi = mid - 1;
+  }
+  return 0;
+}
+
+static uint16_t elem16(uint16_t x, const uint16_t (*hard)[2], int nhard,
+                       double (*kernel)(double))
+{
+  posit16_t px = { .v = x };
+  uint16_t r;
+  double y;
+
+  if (x == POSIT16_NAR_BITS)
+    return POSIT16_NAR_BITS;
+  if (hard_lookup16(hard, nhard, x, &r))
+    return r;
+  y = kernel(p16_to_double(px));
+  if (isinf(y))
+    return y > 0 ? POSIT16_MAXPOS_BITS : negate_bits16(POSIT16_MAXPOS_BITS);
+  return p16_from_double(y).v; /* NaN gives NaR */
+}
+
+/* exp, exp2 and exp10 are positive but underflow double for very negative
+   x; any positive value below minPos rounds to minPos.  */
+static double positive(double y)
+{
+  return y == 0.0 ? DBL_TRUE_MIN : y;
+}
+
+static double k_sqrt(double x) { return x < 0 ? NAN : sqrt(x); }
+static double k_rsqrt(double x) { return x <= 0 ? NAN : 1.0 / sqrt(x); }
+
+static double k_exp(double x) { return positive(exp(x)); }
+static double k_expm1(double x) { return expm1(x); }
+static double k_exp2(double x) { return positive(exp2(x)); }
+static double k_exp10(double x) { return positive(pow(10.0, x)); }
+
+/* 2^x - 1 and 10^x - 1.  Near 0 use expm1 to avoid cancellation;
+   elsewhere the subtraction loses nothing significant.  */
+static double k_exp2m1(double x)
+{
+  return fabs(x) < 1.0 ? expm1(x * LN2_D) : exp2(x) - 1.0;
+}
+
+static double k_exp10m1(double x)
+{
+  return fabs(x) < 0.5 ? expm1(x * LN10_D) : pow(10.0, x) - 1.0;
+}
+
+static double k_log(double x) { return x <= 0 ? NAN : log(x); }
+static double k_log2(double x) { return x <= 0 ? NAN : log2(x); }
+static double k_log10(double x) { return x <= 0 ? NAN : log10(x); }
+static double k_logp1(double x) { return x <= -1 ? NAN : log1p(x); }
+static double k_log2p1(double x) { return x <= -1 ? NAN : log1p(x) / LN2_D; }
+static double k_log10p1(double x)
+{
+  return x <= -1 ? NAN : log1p(x) / LN10_D;
+}
+
+static double k_sin(double x) { return sin(x); }
+static double k_cos(double x) { return cos(x); }
+static double k_tan(double x) { return tan(x); }
+
+/* sinpi, cospi and tanpi reduce the argument exactly before multiplying
+   by pi, so large arguments lose nothing and the exact zeros, ones and
+   poles are found exactly.  fmod is exact, and every subtraction below
+   is exact because the operands are posit16 values reduced to [0, 2]
+   with at least 2^-13 resolution where they are subtracted from 1/2, 1 or
+   2.
+
+   Rounding pi*a to double adds an absolute error of about 2^-53.  Where
+   the result is near zero (cos near pi/2, tan near pi/2) that would be a
+   large relative error, so cospi and tanpi switch to the complementary
+   function of pi*(1/2 - a) on (1/4, 1/2].  sin(pi*a) on [0, 1/2] needs no
+   switch: it is near its maximum where pi*a is largest.  */
+static double k_sinpi(double x)
+{
+  double a = fmod(fabs(x), 2.0), s = x < 0 ? -1.0 : 1.0;
+
+  if (a >= 1.0) {
+    a -= 1.0; /* sin(pi (a + 1)) = -sin(pi a) */
+    s = -s;
+  }
+  if (a > 0.5)
+    a = 1.0 - a; /* a in [0, 1/2] */
+  if (a == 0.0)
+    return 0.0;
+  return s * sin(PI_D * a);
+}
+
+static double k_cospi(double x)
+{
+  double a = fmod(fabs(x), 2.0), s = 1.0;
+
+  if (a > 1.0)
+    a = 2.0 - a; /* a in [0, 1] */
+  if (a > 0.5) {
+    a = 1.0 - a; /* cos(pi (1 - a)) = -cos(pi a) */
+    s = -1.0;
+  }
+  if (a == 0.5)
+    return 0.0;
+  return s * (a <= 0.25 ? cos(PI_D * a) : sin(PI_D * (0.5 - a)));
+}
+
+static double k_tanpi(double x)
+{
+  double a = fmod(fabs(x), 1.0), s = x < 0 ? -1.0 : 1.0;
+
+  if (a > 0.5) {
+    a = 1.0 - a; /* tan(pi (1 - a)) = -tan(pi a) */
+    s = -s;
+  }
+  if (a == 0.0)
+    return 0.0;
+  if (a == 0.5)
+    return NAN; /* pole */
+  return s * (a <= 0.25 ? tan(PI_D * a) : 1.0 / tan(PI_D * (0.5 - a)));
+}
+
+static double k_asin(double x) { return fabs(x) > 1 ? NAN : asin(x); }
+static double k_acos(double x) { return fabs(x) > 1 ? NAN : acos(x); }
+static double k_atan(double x) { return atan(x); }
+static double k_asinpi(double x) { return k_asin(x) / PI_D; }
+static double k_acospi(double x) { return k_acos(x) / PI_D; }
+static double k_atanpi(double x) { return atan(x) / PI_D; }
+
+static double k_sinh(double x) { return sinh(x); }
+static double k_cosh(double x) { return cosh(x); }
+static double k_tanh(double x) { return tanh(x); }
+static double k_asinh(double x) { return asinh(x); }
+static double k_acosh(double x) { return x < 1 ? NAN : acosh(x); }
+static double k_atanh(double x) { return fabs(x) >= 1 ? NAN : atanh(x); }
+
+#define ELEM16(name, NAME)                                                  \
+  posit16_t p16_##name(posit16_t x)                                         \
+  {                                                                         \
+    posit16_t c = { .v = elem16(x.v, hard16_##name, HARD16_##NAME##_N,      \
+                                k_##name) };                                \
+    return c;                                                               \
+  }
+
+ELEM16(sqrt, SQRT)
+ELEM16(rsqrt, RSQRT)
+ELEM16(exp, EXP)
+ELEM16(expm1, EXPM1)
+ELEM16(exp2, EXP2)
+ELEM16(exp2m1, EXP2M1)
+ELEM16(exp10, EXP10)
+ELEM16(exp10m1, EXP10M1)
+ELEM16(log, LOG)
+ELEM16(logp1, LOGP1)
+ELEM16(log2, LOG2)
+ELEM16(log2p1, LOG2P1)
+ELEM16(log10, LOG10)
+ELEM16(log10p1, LOG10P1)
+ELEM16(sin, SIN)
+ELEM16(sinpi, SINPI)
+ELEM16(cos, COS)
+ELEM16(cospi, COSPI)
+ELEM16(tan, TAN)
+ELEM16(tanpi, TANPI)
+ELEM16(asin, ASIN)
+ELEM16(asinpi, ASINPI)
+ELEM16(acos, ACOS)
+ELEM16(acospi, ACOSPI)
+ELEM16(atan, ATAN)
+ELEM16(atanpi, ATANPI)
+ELEM16(sinh, SINH)
+ELEM16(cosh, COSH)
+ELEM16(tanh, TANH)
+ELEM16(asinh, ASINH)
+ELEM16(acosh, ACOSH)
+ELEM16(atanh, ATANH)
 
 /* ---------- Conversions to and from IEEE 754 float and double ---------- */
 

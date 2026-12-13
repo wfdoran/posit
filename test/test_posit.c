@@ -22,8 +22,14 @@
    Conversions from float and double need no such argument: the input is
    already an exact real, so the reference rounds it directly.
 
-   Usage: test_posit [random-cases] [--exhaustive]  */
+   The Section 5.5 elementary functions are checked on every input against
+   hashes of correctly rounded results computed with MPFR by
+   tools/gen_elementary.py.
 
+   Usage: test_posit [random-cases] [--exhaustive]
+          test_posit --dump-elementary  */
+
+#include <fenv.h>
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -882,12 +888,237 @@ static void test_compare_all_pairs(void)
   printf(" %s\n", failures == before ? "ok" : "FAILED");
 }
 
+/* ---------- 5.5 Elementary functions ---------- */
+
+/* Same order as FUNCTIONS in tools/gen_elementary.py.  */
+static const struct {
+  const char *name;
+  posit16_t (*fn)(posit16_t);
+} elem_fns[] = {
+  { "sqrt", p16_sqrt },     { "rsqrt", p16_rsqrt },   { "exp", p16_exp },
+  { "expm1", p16_expm1 },   { "exp2", p16_exp2 },     { "exp2m1", p16_exp2m1 },
+  { "exp10", p16_exp10 },   { "exp10m1", p16_exp10m1 },
+  { "log", p16_log },       { "logp1", p16_logp1 },   { "log2", p16_log2 },
+  { "log2p1", p16_log2p1 }, { "log10", p16_log10 },
+  { "log10p1", p16_log10p1 },
+  { "sin", p16_sin },       { "sinpi", p16_sinpi },   { "cos", p16_cos },
+  { "cospi", p16_cospi },   { "tan", p16_tan },       { "tanpi", p16_tanpi },
+  { "asin", p16_asin },     { "asinpi", p16_asinpi }, { "acos", p16_acos },
+  { "acospi", p16_acospi }, { "atan", p16_atan },     { "atanpi", p16_atanpi },
+  { "sinh", p16_sinh },     { "cosh", p16_cosh },     { "tanh", p16_tanh },
+  { "asinh", p16_asinh },   { "acosh", p16_acosh },   { "atanh", p16_atanh },
+};
+enum { N_ELEM = sizeof elem_fns / sizeof elem_fns[0] };
+
+/* Hashes of the correctly rounded results, from tools/gen_elementary.py
+   (320-bit MPFR, independent of posit.c and of the C math library).  */
+static const struct {
+  const char *name;
+  uint64_t hash;
+} elem_expected[] = {
+#include "elementary_expected.inc"
+};
+
+static uint64_t fnv1a64_results(posit16_t (*fn)(posit16_t))
+{
+  uint64_t h = UINT64_C(0xCBF29CE484222325);
+  for (uint32_t i = 0; i < 0x10000; i++) {
+    posit16_t x = { .v = (uint16_t)i };
+    uint16_t r = fn(x).v;
+    h = (h ^ (r & 0xFF)) * UINT64_C(0x100000001B3);
+    h = (h ^ (r >> 8)) * UINT64_C(0x100000001B3);
+  }
+  return h;
+}
+
+static void check_elementary_hashes(const char *mode)
+{
+  for (int i = 0; i < N_ELEM; i++) {
+    uint64_t got = fnv1a64_results(elem_fns[i].fn);
+    checks++;
+    if (strcmp(elem_fns[i].name, elem_expected[i].name) != 0
+        || got != elem_expected[i].hash) {
+      failures++;
+      printf("  FAIL p16_%s%s: results differ from the MPFR reference "
+             "(run: make check-elementary)\n",
+             elem_fns[i].name, mode);
+    }
+  }
+}
+
+static void test_elementary_all(void)
+{
+  section("elementary functions (all posits, against MPFR hashes)");
+  checks++;
+  if (N_ELEM != sizeof elem_expected / sizeof elem_expected[0]) {
+    failures++;
+    printf("  FAIL elementary_expected.inc has %zu entries, expected %d\n",
+           sizeof elem_expected / sizeof elem_expected[0], (int)N_ELEM);
+    return;
+  }
+  check_elementary_hashes("");
+}
+
+/* The results must not depend on the floating-point rounding mode.  */
+static void test_elementary_rounding_modes(void)
+{
+  static const struct { int mode; const char *name; } modes[] = {
+#ifdef FE_UPWARD
+    { FE_UPWARD, " (FE_UPWARD)" },
+#endif
+#ifdef FE_DOWNWARD
+    { FE_DOWNWARD, " (FE_DOWNWARD)" },
+#endif
+#ifdef FE_TOWARDZERO
+    { FE_TOWARDZERO, " (FE_TOWARDZERO)" },
+#endif
+    { -1, NULL }
+  };
+  section("elementary functions in other rounding modes");
+  for (int m = 0; modes[m].name; m++) {
+    if (fesetround(modes[m].mode) != 0)
+      continue;
+    check_elementary_hashes(modes[m].name);
+    fesetround(FE_TONEAREST);
+  }
+}
+
+static uint16_t P(double x)
+{
+  return p16_from_double(x).v;
+}
+
+static void expect_elem(const char *name, posit16_t (*fn)(posit16_t),
+                        uint16_t a, uint16_t want)
+{
+  posit16_t x = { .v = a };
+  uint16_t got = fn(x).v;
+  checks++;
+  if (got != want) {
+    failures++;
+    printf("  FAIL p16_%s(0x%04X) = 0x%04X, expected 0x%04X\n", name, a, got,
+           want);
+  }
+}
+
+#define EXPECT_ELEM(name, in, want) expect_elem(#name, p16_##name, in, want)
+
+static void test_elementary_known(void)
+{
+  const uint16_t NAR = POSIT16_NAR_BITS, ZERO = POSIT16_ZERO_BITS,
+                 ONE = POSIT16_ONE_BITS, MAXP = POSIT16_MAXPOS_BITS,
+                 MINP = POSIT16_MINPOS_BITS, M_MAXP = 0x8001;
+
+  section("elementary functions known values");
+  for (int i = 0; i < N_ELEM; i++)
+    expect_elem(elem_fns[i].name, elem_fns[i].fn, NAR, NAR);
+
+  EXPECT_ELEM(sqrt, P(4), P(2));
+  EXPECT_ELEM(sqrt, ZERO, ZERO);            /* footnote 6 */
+  EXPECT_ELEM(sqrt, P(-1), NAR);
+  EXPECT_ELEM(rsqrt, P(4), P(0.5));
+  EXPECT_ELEM(rsqrt, ZERO, NAR);
+  EXPECT_ELEM(rsqrt, P(-4), NAR);
+
+  EXPECT_ELEM(exp, ZERO, ONE);
+  EXPECT_ELEM(exp, MAXP, MAXP);             /* saturates */
+  EXPECT_ELEM(exp, M_MAXP, MINP);           /* never 0 */
+  EXPECT_ELEM(expm1, ZERO, ZERO);
+  EXPECT_ELEM(expm1, M_MAXP, P(-1));
+  EXPECT_ELEM(exp2, P(10), P(1024));
+  EXPECT_ELEM(exp2, P(54), P(0x1p52));      /* exact tie, to even */
+  EXPECT_ELEM(exp2, P(-54), P(0x1p-52));    /* exact tie, to even */
+  EXPECT_ELEM(exp2, M_MAXP, MINP);
+  EXPECT_ELEM(exp2m1, P(11), P(2048));      /* 2047 is a tie */
+  EXPECT_ELEM(exp2m1, P(-1), P(-0.5));
+  EXPECT_ELEM(exp10, P(2), P(100));
+  EXPECT_ELEM(exp10, P(4), P(9984));        /* tie 9984/10016, to even */
+  EXPECT_ELEM(exp10, M_MAXP, MINP);
+  EXPECT_ELEM(exp10m1, P(1), P(9));
+
+  EXPECT_ELEM(log, ONE, ZERO);
+  EXPECT_ELEM(log, ZERO, NAR);
+  EXPECT_ELEM(log, P(-1), NAR);
+  EXPECT_ELEM(logp1, ZERO, ZERO);
+  EXPECT_ELEM(logp1, P(-1), NAR);
+  EXPECT_ELEM(logp1, P(-2), NAR);
+  EXPECT_ELEM(log2, P(8), P(3));
+  EXPECT_ELEM(log2, MINP, P(-56));
+  EXPECT_ELEM(log2, ZERO, NAR);
+  EXPECT_ELEM(log2p1, ONE, ONE);
+  EXPECT_ELEM(log2p1, P(-1), NAR);
+  EXPECT_ELEM(log10, P(1000), P(3));
+  EXPECT_ELEM(log10, ZERO, NAR);
+  EXPECT_ELEM(log10p1, P(9), ONE);
+  EXPECT_ELEM(log10p1, P(-1), NAR);
+
+  EXPECT_ELEM(sin, ZERO, ZERO);
+  EXPECT_ELEM(cos, ZERO, ONE);
+  EXPECT_ELEM(tan, ZERO, ZERO);
+  EXPECT_ELEM(sinpi, ONE, ZERO);
+  EXPECT_ELEM(sinpi, P(0.5), ONE);
+  EXPECT_ELEM(sinpi, P(-0.5), P(-1));
+  EXPECT_ELEM(sinpi, P(1.5), P(-1));
+  EXPECT_ELEM(sinpi, MAXP, ZERO);           /* maxPos is an even integer */
+  EXPECT_ELEM(cospi, ZERO, ONE);
+  EXPECT_ELEM(cospi, ONE, P(-1));
+  EXPECT_ELEM(cospi, P(0.5), ZERO);
+  EXPECT_ELEM(cospi, P(-1.5), ZERO);
+  EXPECT_ELEM(cospi, MAXP, ONE);
+  EXPECT_ELEM(tanpi, ONE, ZERO);
+  EXPECT_ELEM(tanpi, P(0.25), ONE);
+  EXPECT_ELEM(tanpi, P(-0.25), P(-1));
+  EXPECT_ELEM(tanpi, P(0.5), NAR);          /* pole */
+  EXPECT_ELEM(tanpi, P(-2.5), NAR);
+
+  EXPECT_ELEM(asin, P(2), NAR);
+  EXPECT_ELEM(asin, ZERO, ZERO);
+  EXPECT_ELEM(asinpi, ONE, P(0.5));
+  EXPECT_ELEM(asinpi, P(-1), P(-0.5));
+  EXPECT_ELEM(asinpi, P(1.5), NAR);
+  EXPECT_ELEM(acos, ONE, ZERO);
+  EXPECT_ELEM(acos, P(-2), NAR);
+  EXPECT_ELEM(acospi, P(-1), ONE);
+  EXPECT_ELEM(acospi, ZERO, P(0.5));
+  EXPECT_ELEM(atanpi, ONE, P(0.25));
+  EXPECT_ELEM(atanpi, MAXP, P(0.5));
+  EXPECT_ELEM(atanpi, M_MAXP, P(-0.5));
+
+  EXPECT_ELEM(sinh, MAXP, MAXP);
+  EXPECT_ELEM(sinh, M_MAXP, M_MAXP);
+  EXPECT_ELEM(cosh, M_MAXP, MAXP);
+  EXPECT_ELEM(cosh, ZERO, ONE);
+  EXPECT_ELEM(tanh, MAXP, ONE);
+  EXPECT_ELEM(tanh, M_MAXP, P(-1));
+  EXPECT_ELEM(asinh, ZERO, ZERO);
+  EXPECT_ELEM(acosh, ONE, ZERO);
+  EXPECT_ELEM(acosh, P(0.5), NAR);
+  EXPECT_ELEM(atanh, ONE, NAR);
+  EXPECT_ELEM(atanh, P(-1), NAR);
+  EXPECT_ELEM(atanh, ZERO, ZERO);
+}
+
+/* For tools/gen_elementary.py --check: every result of every function.  */
+static void dump_elementary(void)
+{
+  for (int i = 0; i < N_ELEM; i++)
+    for (uint32_t j = 0; j < 0x10000; j++) {
+      posit16_t x = { .v = (uint16_t)j };
+      printf("%s %04X %04X\n", elem_fns[i].name, (unsigned)j,
+             elem_fns[i].fn(x).v);
+    }
+}
+
 int main(int argc, char **argv)
 {
   long nrandom = 1000000;
   int exhaustive = 0;
 
   for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--dump-elementary") == 0) {
+      dump_elementary();
+      return EXIT_SUCCESS;
+    }
     if (strcmp(argv[i], "--exhaustive") == 0)
       exhaustive = 1;
     else
@@ -904,6 +1135,9 @@ int main(int argc, char **argv)
   test_basic_known();
   test_basic_all();
   test_compare(nrandom);
+  test_elementary_known();
+  test_elementary_all();
+  test_elementary_rounding_modes();
   test_to_ieee();
   test_from_ieee_known();
   test_from_ieee_boundaries();

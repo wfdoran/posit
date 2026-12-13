@@ -65,6 +65,40 @@ posit16_t p16_mul(posit16_t a, posit16_t b);
 
 posit16_t p16_div(posit16_t a, posit16_t b);
 
+/* 5.5 Elementary functions of one posit value argument. */
+
+posit16_t p16_sqrt(posit16_t x);
+posit16_t p16_rsqrt(posit16_t x);
+posit16_t p16_exp(posit16_t x);
+posit16_t p16_expm1(posit16_t x);
+posit16_t p16_exp2(posit16_t x);
+posit16_t p16_exp2m1(posit16_t x);
+posit16_t p16_exp10(posit16_t x);
+posit16_t p16_exp10m1(posit16_t x);
+posit16_t p16_log(posit16_t x);
+posit16_t p16_logp1(posit16_t x);
+posit16_t p16_log2(posit16_t x);
+posit16_t p16_log2p1(posit16_t x);
+posit16_t p16_log10(posit16_t x);
+posit16_t p16_log10p1(posit16_t x);
+posit16_t p16_sin(posit16_t x);
+posit16_t p16_sinpi(posit16_t x);
+posit16_t p16_cos(posit16_t x);
+posit16_t p16_cospi(posit16_t x);
+posit16_t p16_tan(posit16_t x);
+posit16_t p16_tanpi(posit16_t x);
+posit16_t p16_asin(posit16_t x);
+posit16_t p16_asinpi(posit16_t x);
+posit16_t p16_acos(posit16_t x);
+posit16_t p16_acospi(posit16_t x);
+posit16_t p16_atan(posit16_t x);
+posit16_t p16_atanpi(posit16_t x);
+posit16_t p16_sinh(posit16_t x);
+posit16_t p16_cosh(posit16_t x);
+posit16_t p16_tanh(posit16_t x);
+posit16_t p16_asinh(posit16_t x);
+posit16_t p16_acosh(posit16_t x);
+posit16_t p16_atanh(posit16_t x);
 
 /* Conversions between posit16 and IEEE 754 float/double (Section 6.5).
 

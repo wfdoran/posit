@@ -32,12 +32,15 @@ This is an early, partial implementation. Implemented so far:
 | `p16_sub(a, b)` | `subtraction` | correctly rounded |
 | `p16_mul(a, b)` | `multiplication` | correctly rounded |
 | `p16_div(a, b)` | `division` | correctly rounded; `x / 0` is NaR |
+| `p16_sqrt(x)` … `p16_atanh(x)` | the 32 elementary functions (§5.5) | correctly rounded; see [Elementary functions](#elementary-functions) |
 | `p16_to_float(a)` | conversion to `float` (§6.5) | exact |
 | `p16_to_double(a)` | conversion to `double` (§6.5) | exact |
 | `p16_from_float(x)` | conversion from `float` (§6.5) | correctly rounded |
 | `p16_from_double(x)` | conversion from `double` (§6.5) | correctly rounded |
 
-The rest of the 2022 standard is still to come: the elementary functions, quire operations, and conversions to and from integers and other posit precisions.
+The rest of the 2022 standard is still to come: the functions of two and
+three arguments (§5.6–5.8), quire operations, and conversions to and from
+integers and other posit precisions.
 The library is **not yet posit compliant**. Planned work outside the standard
 is listed in [TODO.md](TODO.md).
 
@@ -115,6 +118,52 @@ open, and this library settles them as follows.
   as optional here (see [TODO.md](TODO.md)). `_Float16` and `__float128` are
   compiler extensions in C11 and are not covered.
 
+## Elementary functions
+
+The §5.5 functions take the names of their C `<math.h>` counterparts,
+prefixed with `p16_`:
+
+| Group | Functions |
+|---|---|
+| roots | `sqrt`, `rsqrt` |
+| exponentials | `exp`, `expm1`, `exp2`, `exp2m1`, `exp10`, `exp10m1` |
+| logarithms | `log`, `logp1`, `log2`, `log2p1`, `log10`, `log10p1` |
+| trigonometric | `sin`, `sinpi`, `cos`, `cospi`, `tan`, `tanpi` |
+| inverse trigonometric | `asin`, `asinpi`, `acos`, `acospi`, `atan`, `atanpi` |
+| hyperbolic | `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` |
+
+`rsqrt`, `exp2m1`, `exp10`, `exp10m1`, `logp1`, `log2p1`, `log10p1` and the
+`...pi` functions are new in C23; the rest are C89 or C99. Every function
+is correctly rounded for all 65,536 inputs.
+
+**NaR results.** Following §5.1, a function returns NaR when its value is
+not a unique real number near the input: NaR in, outside the real domain,
+or at a pole. Concretely: `sqrt` of a negative; `rsqrt` of zero or a
+negative; `log`, `log2`, `log10` of zero or a negative; the `...p1` logs of
+-1 or less; `asin`, `acos` and their `...pi` forms outside [-1, 1]; `acosh`
+below 1; `atanh` of ±1 or beyond; and `tanpi` at odd multiples of 1/2.
+`tan` has no pole at any posit, since π/2 is irrational. Results that are
+real but out of range follow §4.1 like everything else: `p16_exp(maxPos)`
+is maxPos and `p16_exp(-maxPos)` is minPos, never NaR or zero.
+
+**How they are computed.** Each function evaluates a `double` approximation
+with the C math library and rounds that to posit16. The C23 functions are
+built from C99 ones; `sinpi`, `cospi` and `tanpi` reduce their argument
+exactly first, so huge arguments and the exact zeros, ones and poles come
+out exactly. Rounding twice is safe unless the exact result lies extremely
+close to a posit16 rounding midpoint. `tools/gen_elementary.py` uses
+320-bit MPFR arithmetic to find every input whose exact result is within a
+relative distance of 2⁻⁴⁰ of a midpoint. There are 12 such inputs, mostly
+exact ties such as 2⁵⁴ and 10⁴, and their results come from tables in
+`posit16_elementary.inc`.
+
+**Requirements.** Programs that use these functions must link with `-lm`.
+The results are correct as long as the C math library is accurate to
+within 2⁻⁴¹ relative, about 2,000 ulps; mainstream libraries are within a
+few ulps. `make test` checks every result on your platform, in all four
+IEEE rounding modes. Do not build `posit.c` with `-ffast-math`, which
+breaks the NaN and infinity handling.
+
 ## Building and testing
 
 ```sh
@@ -123,6 +172,15 @@ make test             # runs the unit tests (a few seconds)
 make test-exhaustive  # all 2^32 operand pairs per operation, all 2^32 floats,
                       # and all 2^32 comparison pairs (slow)
 make clean
+```
+
+These two targets need Python 3 and gmpy2; nothing else does:
+
+```sh
+make check-elementary # compares every elementary function result with MPFR
+                      # and lists any input that differs
+make gen-elementary   # regenerates posit16_elementary.inc and
+                      # test/elementary_expected.inc
 ```
 
 `make test` checks the results against an independent reference implementation
@@ -142,7 +200,11 @@ with the standard's Section 4.1 algorithm. It covers:
   and +0.0 bit patterns and round trips;
 - float and double to posit at, and one ulp either side of, every posit and
   every rounding midpoint, plus infinities, NaNs, signed zeros, subnormals and
-  1,000,000 random inputs.
+  1,000,000 random inputs;
+- the 32 elementary functions on all 65,536 inputs each, against hashes of
+  the correctly rounded results computed with MPFR by
+  `tools/gen_elementary.py`, in every IEEE rounding mode, plus known values
+  for the domain edges, poles, saturation and exact ties.
 
 `test/test_posit N` uses `N` random cases instead of 1,000,000.
 
@@ -154,8 +216,10 @@ keeping a sticky bit for any discarded nonzero bits. The result is rounded
 exactly once. Rounding works on the infinitely precise posit bit string:
 round to nearest, ties to the encoding whose last bit is 0, with
 saturation at minPos and maxPos. This is equivalent to the standard's
-algorithm. The library does no floating-point arithmetic; the float and
-double conversions work on bit patterns.
+algorithm. The arithmetic, basic and comparison functions do no
+floating-point arithmetic, and the float and double conversions work on
+bit patterns. Only the elementary functions use floating point (see
+above).
 
 ## References
 

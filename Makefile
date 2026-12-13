@@ -6,17 +6,17 @@ LIB      = libposit.a
 OBJS     = posit.o
 TEST_BIN = test/test_posit
 
-.PHONY: all test test-exhaustive clean
+.PHONY: all test test-exhaustive check-elementary gen-elementary clean
 
 all: $(LIB)
 
 $(LIB): $(OBJS)
 	$(AR) rcs $@ $^
 
-posit.o: posit.c posit.h
+posit.o: posit.c posit.h posit16_elementary.inc
 	$(CC) $(CFLAGS) -c -o $@ posit.c
 
-$(TEST_BIN): test/test_posit.c $(LIB) posit.h
+$(TEST_BIN): test/test_posit.c test/elementary_expected.inc $(LIB) posit.h
 	$(CC) $(CFLAGS) -I. -o $@ test/test_posit.c $(LIB) -lm
 
 test: $(TEST_BIN)
@@ -26,6 +26,17 @@ test: $(TEST_BIN)
 # comparisons, and all 2^32 floats.  Takes a long time (tens of minutes).
 test-exhaustive: $(TEST_BIN)
 	./$(TEST_BIN) 0 --exhaustive
+
+# Compares every result of every elementary function with MPFR and lists
+# the inputs that differ.  Needs Python 3 and gmpy2.
+check-elementary: $(TEST_BIN)
+	python3 tools/gen_elementary.py --check ./$(TEST_BIN)
+
+# Regenerates posit16_elementary.inc and test/elementary_expected.inc.
+# Needs Python 3 and gmpy2.  Only needed if the reference computation in
+# tools/gen_elementary.py changes.
+gen-elementary:
+	python3 tools/gen_elementary.py --generate
 
 clean:
 	rm -f $(OBJS) $(LIB) $(TEST_BIN)
