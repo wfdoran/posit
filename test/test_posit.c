@@ -22,15 +22,17 @@
    Conversions from float and double need no such argument: the input is
    already an exact real, so the reference rounds it directly.
 
-   The Section 5.5 elementary functions are checked on every input against
-   hashes of correctly rounded results computed with MPFR by
-   tools/gen_elementary.py.
+   The functions of Sections 5.5 to 5.8 are checked against hashes of
+   correctly rounded results computed with MPFR by tools/gen_elementary.py:
+   on every input for one-argument functions, and on fixed structured and
+   pseudo-random input sets for the others.
 
    Usage: test_posit [random-cases] [--exhaustive]
-          test_posit --dump-elementary  */
+          test_posit --dump NAME  */
 
 #include <fenv.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -919,44 +921,209 @@ static const struct {
 #include "elementary_expected.inc"
 };
 
-static uint64_t fnv1a64_results(posit16_t (*fn)(posit16_t))
+/* The test inputs of the other functions, defined identically in
+   tools/gen_elementary.py.  Results are passed to a sink in input order.  */
+
+typedef struct {
+  uint64_t hash; /* FNV-1a 64 */
+  FILE *dump;    /* or write each result, low byte first */
+} sink_t;
+
+static void sink(sink_t *k, uint16_t r)
 {
-  uint64_t h = UINT64_C(0xCBF29CE484222325);
-  for (uint32_t i = 0; i < 0x10000; i++) {
-    posit16_t x = { .v = (uint16_t)i };
-    uint16_t r = fn(x).v;
-    h = (h ^ (r & 0xFF)) * UINT64_C(0x100000001B3);
-    h = (h ^ (r >> 8)) * UINT64_C(0x100000001B3);
+  if (k->dump) {
+    putc(r & 0xFF, k->dump);
+    putc(r >> 8, k->dump);
+    return;
   }
-  return h;
+  k->hash = (k->hash ^ (r & 0xFF)) * UINT64_C(0x100000001B3);
+  k->hash = (k->hash ^ (r >> 8)) * UINT64_C(0x100000001B3);
 }
 
-static void check_elementary_hashes(const char *mode)
+static uint64_t sm_next(uint64_t *state)
 {
-  for (int i = 0; i < N_ELEM; i++) {
-    uint64_t got = fnv1a64_results(elem_fns[i].fn);
+  uint64_t z = (*state += UINT64_C(0x9E3779B97F4A7C15));
+  z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+  z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+  return z ^ (z >> 31);
+}
+
+static posit16_t PB(uint64_t bits)
+{
+  posit16_t p = { .v = (uint16_t)bits };
+  return p;
+}
+
+#define N_RANDOM_PAIRS (1L << 20)
+#define N_RANDOM_TRIPLES (1L << 20)
+#define N_RANDOM_INT (1L << 18)
+
+/* The inputs of the pow, atan2 and atan2pi tables in posit.c.  */
+static const uint16_t hard_pairs[][2] = {
+#include "elementary_pairs.inc"
+};
+
+static void run_pairs(posit16_t (*fn)(posit16_t, posit16_t), sink_t *k)
+{
+  static const uint16_t specials[] = {
+    0x0001, 0x0002, 0x0003, 0x7FFD, 0x7FFE, 0x7FFF, 0x3FFF,
+    0x4000, 0x4001, 0x3800, 0x4800, 0x5000, 0x8000, 0x8001,
+    0x8002, 0xBFFF, 0xC000, 0xC001, 0xFFFD, 0xFFFE, 0xFFFF,
+  };
+  static uint16_t set[0x10000];
+  static int nset = 0;
+  uint64_t st = UINT64_C(0x0123456789ABCDEF);
+
+  if (nset == 0) {
+    static unsigned char mark[0x10000];
+    for (uint32_t i = 0; i < 0x10000; i += 257)
+      mark[i] = 1;
+    for (size_t i = 0; i < sizeof specials / sizeof specials[0]; i++)
+      mark[specials[i]] = 1;
+    for (uint32_t i = 0; i < 0x10000; i++)
+      if (mark[i])
+        set[nset++] = (uint16_t)i;
+  }
+  for (int i = 0; i < nset; i++)
+    for (int j = 0; j < nset; j++)
+      sink(k, fn(PB(set[i]), PB(set[j])).v);
+  for (long i = 0; i < N_RANDOM_PAIRS; i++) {
+    uint64_t r = sm_next(&st);
+    sink(k, fn(PB(r), PB(r >> 16)).v);
+  }
+  for (long i = 0; i < N_RANDOM_PAIRS; i++) {
+    uint64_t r = sm_next(&st);
+    uint16_t m = (uint16_t)(0x3000 + ((r >> 16) & 0xFFFF) % 0x2800);
+    sink(k, fn(PB(r), PB((r >> 40) & 1 ? 0u - m : m)).v);
+  }
+  for (size_t i = 0; i < sizeof hard_pairs / sizeof hard_pairs[0]; i++)
+    sink(k, fn(PB(hard_pairs[i][0]), PB(hard_pairs[i][1])).v);
+}
+
+static void run_triples(posit16_t (*fn)(posit16_t, posit16_t, posit16_t),
+                        sink_t *k)
+{
+  static const uint16_t t[] = {
+    0x0000, 0x0001, 0x0002, 0x7FFE, 0x7FFF, 0x8000, 0x8001, 0xFFFF, 0x4000,
+    0xC000, 0x4001, 0x3FFF, 0x2000, 0x6000, 0x5555, 0x2AAA, 0x1234, 0x7000,
+  };
+  enum { NT = sizeof t / sizeof t[0] };
+  uint64_t st = UINT64_C(0xFEDCBA9876543210);
+
+  for (int a = 0; a < NT; a++)
+    for (int b = 0; b < NT; b++)
+      for (int c = 0; c < NT; c++)
+        sink(k, fn(PB(t[a]), PB(t[b]), PB(t[c])).v);
+  for (long i = 0; i < N_RANDOM_TRIPLES; i++) {
+    uint64_t r = sm_next(&st);
+    sink(k, fn(PB(r), PB(r >> 16), PB(r >> 32)).v);
+  }
+}
+
+static void run_ints(posit16_t (*fn)(posit16_t, long long), sink_t *k)
+{
+  static const long long specials[] = {
+    100, -100, 1000, -1000, 12345, -12345, 65537, -65537, 1LL << 20,
+    -(1LL << 20), (1LL << 31) - 1, -((1LL << 31) - 1), 1LL << 31,
+    -(1LL << 31), (1LL << 40) + 1, -((1LL << 40) + 1), (1LL << 53) + 1,
+    -((1LL << 53) + 1), 1LL << 62, -(1LL << 62), LLONG_MAX, LLONG_MIN,
+    -LLONG_MAX,
+  };
+  uint64_t st = UINT64_C(0x5DEECE66D);
+
+  for (long long n = -64; n <= 64; n++)
+    for (uint32_t x = 0; x < 0x10000; x++)
+      sink(k, fn(PB(x), n).v);
+  for (size_t i = 0; i < sizeof specials / sizeof specials[0]; i++)
+    for (uint32_t x = 0; x < 0x10000; x++)
+      sink(k, fn(PB(x), specials[i]).v);
+  for (long i = 0; i < N_RANDOM_INT; i++) {
+    uint64_t r1 = sm_next(&st), r2 = sm_next(&st);
+    long long n = (long long)(r2 >> (1 + ((r1 >> 16) & 0xFFFF) % 63));
+    if ((r1 >> 22) & 1)
+      n = -n;
+    sink(k, fn(PB(r1), n).v);
+  }
+}
+
+/* Every function in the order of elementary_expected.inc.  */
+static const struct {
+  const char *name;
+  posit16_t (*fn2)(posit16_t, posit16_t);
+  posit16_t (*fn3)(posit16_t, posit16_t, posit16_t);
+  posit16_t (*fni)(posit16_t, long long);
+} more_fns[] = {
+  { "hypot", p16_hypot, NULL, NULL },
+  { "pow", p16_pow, NULL, NULL },
+  { "atan2", p16_atan2, NULL, NULL },
+  { "atan2pi", p16_atan2pi, NULL, NULL },
+  { "fmm", NULL, p16_fmm, NULL },
+  { "compoundn", NULL, NULL, p16_compoundn },
+  { "rootn", NULL, NULL, p16_rootn },
+};
+enum { N_MORE = sizeof more_fns / sizeof more_fns[0], N_ALL = N_ELEM + N_MORE };
+
+static const char *fn_name(int i)
+{
+  return i < N_ELEM ? elem_fns[i].name : more_fns[i - N_ELEM].name;
+}
+
+static void run_fn(int i, sink_t *k)
+{
+  if (i < N_ELEM) {
+    for (uint32_t j = 0; j < 0x10000; j++)
+      sink(k, elem_fns[i].fn(PB(j)).v);
+    return;
+  }
+  i -= N_ELEM;
+  if (more_fns[i].fn2)
+    run_pairs(more_fns[i].fn2, k);
+  else if (more_fns[i].fn3)
+    run_triples(more_fns[i].fn3, k);
+  else
+    run_ints(more_fns[i].fni, k);
+}
+
+static void check_elementary_hashes(const char *mode, int first, int last)
+{
+  for (int i = first; i < last; i++) {
+    sink_t k = { UINT64_C(0xCBF29CE484222325), NULL };
+    run_fn(i, &k);
     checks++;
-    if (strcmp(elem_fns[i].name, elem_expected[i].name) != 0
-        || got != elem_expected[i].hash) {
+    if (strcmp(fn_name(i), elem_expected[i].name) != 0
+        || k.hash != elem_expected[i].hash) {
       failures++;
       printf("  FAIL p16_%s%s: results differ from the MPFR reference "
              "(run: make check-elementary)\n",
-             elem_fns[i].name, mode);
+             fn_name(i), mode);
     }
   }
 }
 
 static void test_elementary_all(void)
 {
-  section("elementary functions (all posits, against MPFR hashes)");
+  section("Sections 5.5-5.8 (against MPFR hashes)");
   checks++;
-  if (N_ELEM != sizeof elem_expected / sizeof elem_expected[0]) {
+  if (N_ALL != sizeof elem_expected / sizeof elem_expected[0]) {
     failures++;
     printf("  FAIL elementary_expected.inc has %zu entries, expected %d\n",
-           sizeof elem_expected / sizeof elem_expected[0], (int)N_ELEM);
+           sizeof elem_expected / sizeof elem_expected[0], (int)N_ALL);
     return;
   }
-  check_elementary_hashes("");
+  check_elementary_hashes("", 0, N_ALL);
+}
+
+/* For tools/gen_elementary.py --check.  */
+static int dump_fn(const char *name)
+{
+  for (int i = 0; i < N_ALL; i++)
+    if (strcmp(fn_name(i), name) == 0) {
+      sink_t k = { 0, stdout };
+      run_fn(i, &k);
+      return EXIT_SUCCESS;
+    }
+  fprintf(stderr, "unknown function %s\n", name);
+  return EXIT_FAILURE;
 }
 
 /* The results must not depend on the floating-point rounding mode.  */
@@ -978,7 +1145,7 @@ static void test_elementary_rounding_modes(void)
   for (int m = 0; modes[m].name; m++) {
     if (fesetround(modes[m].mode) != 0)
       continue;
-    check_elementary_hashes(modes[m].name);
+    check_elementary_hashes(modes[m].name, 0, N_ALL);
     fesetround(FE_TONEAREST);
   }
 }
@@ -1098,15 +1265,115 @@ static void test_elementary_known(void)
   EXPECT_ELEM(atanh, ZERO, ZERO);
 }
 
-/* For tools/gen_elementary.py --check: every result of every function.  */
-static void dump_elementary(void)
+static void expect_bits(const char *what, uint16_t got, uint16_t want)
 {
-  for (int i = 0; i < N_ELEM; i++)
-    for (uint32_t j = 0; j < 0x10000; j++) {
-      posit16_t x = { .v = (uint16_t)j };
-      printf("%s %04X %04X\n", elem_fns[i].name, (unsigned)j,
-             elem_fns[i].fn(x).v);
-    }
+  checks++;
+  if (got != want) {
+    failures++;
+    printf("  FAIL %s = 0x%04X, expected 0x%04X\n", what, got, want);
+  }
+}
+
+#define EXPECT2(name, a, b, want)                                           \
+  expect_bits("p16_" #name "(" #a ", " #b ")",                              \
+              p16_##name(PB(a), PB(b)).v, want)
+#define EXPECT3(name, a, b, c, want)                                        \
+  expect_bits("p16_" #name "(" #a ", " #b ", " #c ")",                      \
+              p16_##name(PB(a), PB(b), PB(c)).v, want)
+#define EXPECTN(name, a, n, want)                                           \
+  expect_bits("p16_" #name "(" #a ", " #n ")", p16_##name(PB(a), n).v, want)
+
+static void test_more_known(void)
+{
+  const uint16_t NAR = POSIT16_NAR_BITS, ZERO = POSIT16_ZERO_BITS,
+                 ONE = POSIT16_ONE_BITS, MAXP = POSIT16_MAXPOS_BITS,
+                 MINP = POSIT16_MINPOS_BITS;
+  const double PI = 3.14159265358979323846;
+
+  section("Sections 5.6-5.8 known values");
+
+  EXPECT2(hypot, P(3), P(4), P(5));
+  EXPECT2(hypot, P(-3), P(4), P(5));
+  EXPECT2(hypot, P(5), P(-12), P(13));
+  EXPECT2(hypot, ZERO, ZERO, ZERO);
+  EXPECT2(hypot, ZERO, P(-7), P(7));
+  EXPECT2(hypot, NAR, ONE, NAR);
+  EXPECT2(hypot, ZERO, NAR, NAR);
+  EXPECT2(hypot, MAXP, MAXP, MAXP);
+  EXPECT2(hypot, MINP, MINP, MINP);
+
+  EXPECT2(pow, P(2), P(10), P(1024));
+  EXPECT2(pow, P(-2), P(3), P(-8));
+  EXPECT2(pow, P(-2), P(-2), P(0.25));
+  EXPECT2(pow, P(-2), P(0.5), NAR); /* not real */
+  EXPECT2(pow, P(4), P(0.5), P(2));
+  EXPECT2(pow, P(5), ZERO, ONE);
+  EXPECT2(pow, P(-5), ZERO, ONE);
+  EXPECT2(pow, ZERO, ZERO, NAR);
+  EXPECT2(pow, ZERO, P(2), ZERO);
+  EXPECT2(pow, ZERO, P(-1), NAR);
+  EXPECT2(pow, NAR, ZERO, NAR);
+  EXPECT2(pow, ONE, NAR, NAR);
+  EXPECT2(pow, P(2), P(100), MAXP);
+  EXPECT2(pow, P(2), P(-100), MINP);
+  EXPECT2(pow, P(-2), P(101), 0x8001); /* -maxPos */
+
+  /* Standard argument order: atan2(x, y) is the angle of x + iy.  */
+  EXPECT2(atan2, ONE, ZERO, ZERO);
+  EXPECT2(atan2, ZERO, ONE, P(PI / 2));
+  EXPECT2(atan2, P(-1), ZERO, P(PI));
+  EXPECT2(atan2, ZERO, P(-1), P(-PI / 2));
+  EXPECT2(atan2, ONE, ONE, P(PI / 4));
+  EXPECT2(atan2, P(-1), P(-1), P(-3 * PI / 4));
+  EXPECT2(atan2, ZERO, ZERO, NAR);
+  EXPECT2(atan2, NAR, ONE, NAR);
+  EXPECT2(atan2, ONE, P(0x1p-20), P(0x1p-20)); /* small angle */
+  EXPECT2(atan2, MAXP, MINP, MINP);
+  EXPECT2(atan2pi, P(-1), ZERO, ONE);
+  EXPECT2(atan2pi, ZERO, ONE, P(0.5));
+  EXPECT2(atan2pi, ONE, P(-1), P(-0.25));
+  EXPECT2(atan2pi, P(-1), P(-1), P(-0.75));
+  EXPECT2(atan2pi, ZERO, ZERO, NAR);
+
+  EXPECT3(fmm, P(2), P(3), P(4), P(24));
+  EXPECT3(fmm, P(-2), P(3), P(0.5), P(-3));
+  EXPECT3(fmm, ZERO, MAXP, MAXP, ZERO);
+  EXPECT3(fmm, NAR, ZERO, ONE, NAR);
+  EXPECT3(fmm, ONE, ONE, NAR, NAR);
+  EXPECT3(fmm, MAXP, MAXP, MINP, MAXP); /* 2^56: no overflow inside */
+  EXPECT3(fmm, MINP, MINP, MAXP, MINP);
+
+  EXPECTN(compoundn, P(-3), 0, ONE); /* n = 0 gives 1 for every real */
+  EXPECTN(compoundn, P(-1), 0, ONE);
+  EXPECTN(compoundn, NAR, 0, NAR);
+  EXPECTN(compoundn, P(-1), 3, ZERO);
+  EXPECTN(compoundn, P(-1), -1, NAR);
+  EXPECTN(compoundn, ONE, 10, P(1024));
+  EXPECTN(compoundn, P(0.5), 2, P(2.25));
+  EXPECTN(compoundn, P(-3), 3, P(-8)); /* x < -1: real result */
+  EXPECTN(compoundn, P(-3), 2, P(4));
+  EXPECTN(compoundn, P(-3), -1, P(-0.5));
+  EXPECTN(compoundn, ZERO, LLONG_MIN, ONE);
+  EXPECTN(compoundn, ONE, LLONG_MAX, MAXP);
+  EXPECTN(compoundn, P(-0.5), LLONG_MAX, MINP);
+  EXPECTN(compoundn, P(-2), LLONG_MAX, P(-1));
+  EXPECTN(compoundn, P(-2), LLONG_MIN, ONE);
+
+  EXPECTN(rootn, P(8), 3, P(2));
+  EXPECTN(rootn, P(-8), 3, P(-2));
+  EXPECTN(rootn, P(-8), 2, NAR);
+  EXPECTN(rootn, P(4), 0, NAR);
+  EXPECTN(rootn, ZERO, 3, ZERO);
+  EXPECTN(rootn, ZERO, -2, NAR);
+  EXPECTN(rootn, P(4), -2, P(0.5));
+  EXPECTN(rootn, P(16), 4, P(2));
+  EXPECTN(rootn, P(3), 1, P(3));
+  EXPECTN(rootn, P(4), -1, P(0.25));
+  EXPECTN(rootn, NAR, 1, NAR);
+  EXPECTN(rootn, MAXP, 56, P(2));
+  EXPECTN(rootn, MAXP, -56, P(0.5));
+  EXPECTN(rootn, MAXP, LLONG_MAX, ONE);
+  EXPECTN(rootn, P(-2), LLONG_MIN, NAR);
 }
 
 int main(int argc, char **argv)
@@ -1115,10 +1382,8 @@ int main(int argc, char **argv)
   int exhaustive = 0;
 
   for (int i = 1; i < argc; i++) {
-    if (strcmp(argv[i], "--dump-elementary") == 0) {
-      dump_elementary();
-      return EXIT_SUCCESS;
-    }
+    if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc)
+      return dump_fn(argv[i + 1]);
     if (strcmp(argv[i], "--exhaustive") == 0)
       exhaustive = 1;
     else
@@ -1136,6 +1401,7 @@ int main(int argc, char **argv)
   test_basic_all();
   test_compare(nrandom);
   test_elementary_known();
+  test_more_known();
   test_elementary_all();
   test_elementary_rounding_modes();
   test_to_ieee();

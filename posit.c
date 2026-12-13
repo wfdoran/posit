@@ -484,6 +484,15 @@ static int hard_lookup16(const uint16_t (*tab)[2], int n, uint16_t x,
   return 0;
 }
 
+/* Round a double approximation of a result.  An infinity means the exact
+   result overflowed double, so it rounds to +-maxPos; NaN gives NaR.  */
+static uint16_t round_double16(double y)
+{
+  if (isinf(y))
+    return y > 0 ? POSIT16_MAXPOS_BITS : negate_bits16(POSIT16_MAXPOS_BITS);
+  return p16_from_double(y).v;
+}
+
 static uint16_t elem16(uint16_t x, const uint16_t (*hard)[2], int nhard,
                        double (*kernel)(double))
 {
@@ -496,9 +505,7 @@ static uint16_t elem16(uint16_t x, const uint16_t (*hard)[2], int nhard,
   if (hard_lookup16(hard, nhard, x, &r))
     return r;
   y = kernel(p16_to_double(px));
-  if (isinf(y))
-    return y > 0 ? POSIT16_MAXPOS_BITS : negate_bits16(POSIT16_MAXPOS_BITS);
-  return p16_from_double(y).v; /* NaN gives NaR */
+  return round_double16(y);
 }
 
 /* exp, exp2 and exp10 are positive but underflow double for very negative
@@ -653,6 +660,667 @@ ELEM16(tanh, TANH)
 ELEM16(asinh, ASINH)
 ELEM16(acosh, ACOSH)
 ELEM16(atanh, ATANH)
+
+/* ---------- 5.6 Elementary functions of two posit value arguments ---------- */
+
+/* |x| = odd * 2^e, for x not zero or NaR.  */
+static void odd_form16(uint16_t x, uint64_t *odd, int *e)
+{
+  unpacked16 u = decode16(x);
+  uint32_t s = u.sig;
+  int tz = 0;
+
+  while (!(s & 1)) {
+    s >>= 1;
+    tz++;
+  }
+  *odd = s;
+  *e = u.scale - 31 + tz;
+}
+
+static uint16_t abs_bits16(uint16_t x)
+{
+  return (x & 0x8000) ? negate_bits16(x) : x;
+}
+
+/* floor(sqrt(n)), bit by bit.  */
+static uint64_t isqrt64(uint64_t n)
+{
+  uint64_t r = 0, bit = UINT64_C(1) << 62;
+
+  while (bit > n)
+    bit >>= 2;
+  while (bit) {
+    if (n >= r + bit) {
+      n -= r + bit;
+      r = (r >> 1) + bit;
+    } else {
+      r >>= 1;
+    }
+    bit >>= 2;
+  }
+  return r;
+}
+
+/* hypot is computed exactly in integers.  With |a| = A 2^(sa-11) and
+   |b| = B 2^(sb-11), A and B 12-bit integers and sa >= sb:
+   a^2 + b^2 = (A^2 4^(sa-sb) + B^2) 4^(sb-11).
+   If sa - sb >= 8 then (b/a)^2 < 2^-14, so the result lies strictly between
+   |a| and |a| (1 + 2^-15), closer to |a| than the next midpoint (at least
+   2^-13 away relatively): it rounds to |a|.  Otherwise the sum fits in 39
+   bits, and an integer square root with remainder gives the result to 24
+   bits plus a sticky bit.  */
+posit16_t p16_hypot(posit16_t a, posit16_t b)
+{
+  posit16_t c;
+  unpacked16 ua, ub, t;
+  uint16_t big;
+  uint64_t A, B, S, r;
+  int d, top;
+
+  if (a.v == POSIT16_NAR_BITS || b.v == POSIT16_NAR_BITS) {
+    c.v = POSIT16_NAR_BITS;
+    return c;
+  }
+  if (a.v == POSIT16_ZERO_BITS || b.v == POSIT16_ZERO_BITS) {
+    c.v = abs_bits16((uint16_t)(a.v | b.v)); /* the other one, or 0 */
+    return c;
+  }
+
+  ua = decode16(a.v);
+  ub = decode16(b.v);
+  big = a.v;
+  if (ub.scale > ua.scale) {
+    t = ua;
+    ua = ub;
+    ub = t;
+    big = b.v;
+  }
+  d = ua.scale - ub.scale;
+  if (d >= 8) {
+    c.v = abs_bits16(big);
+    return c;
+  }
+  A = ua.sig >> 20;
+  B = ub.sig >> 20;
+  S = ((A * A) << (2 * d)) + B * B; /* < 2^39 */
+  S <<= 24;                         /* < 2^63; root gains 12 bits */
+  r = isqrt64(S);
+  top = 63 - clz64(r);
+  /* sqrt(S) = r + fraction, and the result is sqrt(S) 2^(sb-23).  */
+  c.v = encode16(0, ub.scale - 23 + top, r << (62 - top), S != r * r);
+  return c;
+}
+
+static int hard_lookup2_16(const uint16_t (*tab)[3], int n, uint16_t a,
+                           uint16_t b, uint16_t *result)
+{
+  uint32_t key = ((uint32_t)a << 16) | b;
+  int lo = 0, hi = n - 1;
+
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2;
+    uint32_t k = ((uint32_t)tab[mid][0] << 16) | tab[mid][1];
+    if (k == key) {
+      *result = tab[mid][2];
+      return 1;
+    }
+    if (k < key)
+      lo = mid + 1;
+    else
+      hi = mid - 1;
+  }
+  return 0;
+}
+
+/* b is an integer-valued posit.  Every posit16 integer of magnitude 2^12
+   or more is even, since at most 11 fraction bits follow the hidden bit.  */
+static int is_odd_integer16(uint16_t b)
+{
+  unpacked16 u = decode16(b);
+
+  if (u.scale < 0 || u.scale >= 12)
+    return 0;
+  return (int)(((u.sig >> 20) >> (11 - u.scale)) & 1);
+}
+
+/* pow, atan2 and atan2pi work like the one-argument functions: a double
+   approximation from the C math library, rounded to posit16, except for
+   the inputs in posit16_elementary.inc whose exact results lie within
+   2^-40 of a rounding midpoint.  Those were found by evaluating all 2^32
+   input pairs (tools/gen_elementary.py).
+
+   pow follows Section 5.1: pow(0, 0) is NaR (x^y has no limit there),
+   pow(0, y < 0) is NaR (a pole), a negative base needs an integer exponent
+   (otherwise the value is complex), and a NaR argument always gives NaR,
+   even pow(1, NaR) and pow(NaR, 0).  */
+posit16_t p16_pow(posit16_t a, posit16_t b)
+{
+  posit16_t c;
+  uint16_t r;
+  double y;
+  int neg = 0;
+
+  if (a.v == POSIT16_NAR_BITS || b.v == POSIT16_NAR_BITS) {
+    c.v = POSIT16_NAR_BITS;
+    return c;
+  }
+  if (b.v == POSIT16_ZERO_BITS) {
+    c.v = a.v == POSIT16_ZERO_BITS ? POSIT16_NAR_BITS : POSIT16_ONE_BITS;
+    return c;
+  }
+  if (a.v == POSIT16_ZERO_BITS) {
+    c.v = (b.v & 0x8000) ? POSIT16_NAR_BITS : POSIT16_ZERO_BITS;
+    return c;
+  }
+  if (hard_lookup2_16(hard16_pow, HARD16_POW_N, a.v, b.v, &r)) {
+    c.v = r;
+    return c;
+  }
+  if (a.v & 0x8000) {
+    if (round_int16(b.v, RI_NEAREST) != b.v) {
+      c.v = POSIT16_NAR_BITS; /* complex */
+      return c;
+    }
+    neg = is_odd_integer16(b.v);
+  }
+  y = positive(pow(fabs(p16_to_double(a)), p16_to_double(b)));
+  c.v = round_double16(neg ? -y : y);
+  return c;
+}
+
+/* y / x rounded as if the quotient were slightly smaller in magnitude
+   than it is.  For atan2(y, x) with x > 0 and |y/x| < 2^-13:
+   atan(r) = r (1 - d) with 0 < d < r^2 / 3 < 2^-27.  If r = y/x is a
+   posit16 or a rounding midpoint, atan(r) lies just below it in magnitude.
+   Otherwise r is at least 2^-25 (relative) from every midpoint, because
+   y, x and the midpoint have short significands, so the factor (1 - d)
+   cannot move it across one.  Either way, rounding "r minus a little"
+   gives the correctly rounded atan2.  A double evaluation cannot do this:
+   for tiny r it returns r itself, and a midpoint would round to even.  */
+static uint16_t div_below16(uint16_t y, uint16_t x)
+{
+  unpacked16 uy = decode16(y), ux = decode16(x);
+  uint64_t num = (uint64_t)uy.sig << 32, q = num / ux.sig, sig;
+  int scale = uy.scale - ux.scale, sticky = (num % ux.sig) != 0;
+
+  if (q >> 32) {
+    sig = q << 30;
+  } else {
+    sig = q << 31;
+    scale--;
+  }
+  if (!sticky) { /* exact quotient: make it slightly smaller */
+    if (sig == UINT64_C(1) << 62) {
+      scale--;
+      sig = UINT64_C(0x7FFFFFFFFFFFFFFF);
+    } else {
+      sig--;
+    }
+    sticky = 1;
+  }
+  return encode16(uy.sign ^ ux.sign, scale, sig, sticky);
+}
+
+/* Argument order follows the standard: arcTan2(x, y) is the angle of
+   x + iy, in (-pi, pi].  That is C's atan2(y, x).  The angle of a negative
+   real is +pi (posits have no signed zero), and the angle of 0 is NaR.  */
+static uint16_t atan2_common16(posit16_t x, posit16_t y,
+                               const uint16_t (*hard)[3], int nhard,
+                               double scale)
+{
+  uint16_t r;
+
+  if (x.v == POSIT16_NAR_BITS || y.v == POSIT16_NAR_BITS
+      || (x.v == POSIT16_ZERO_BITS && y.v == POSIT16_ZERO_BITS))
+    return POSIT16_NAR_BITS;
+  if (scale == 1.0 && !(x.v & 0x8000) && x.v != POSIT16_ZERO_BITS
+      && y.v != POSIT16_ZERO_BITS
+      && decode16(y.v).scale - decode16(x.v).scale <= -14)
+    return div_below16(y.v, x.v); /* small angle */
+  if (hard_lookup2_16(hard, nhard, x.v, y.v, &r))
+    return r;
+  return round_double16(atan2(p16_to_double(y), p16_to_double(x)) / scale);
+}
+
+posit16_t p16_atan2(posit16_t x, posit16_t y)
+{
+  posit16_t c = { .v = atan2_common16(x, y, hard16_atan2, HARD16_ATAN2_N,
+                                      1.0) };
+  return c;
+}
+
+posit16_t p16_atan2pi(posit16_t x, posit16_t y)
+{
+  posit16_t c = { .v = atan2_common16(x, y, hard16_atan2pi,
+                                      HARD16_ATAN2PI_N, PI_D) };
+  return c;
+}
+
+/* ---------- 5.7 Functions of three posit value arguments ---------- */
+
+/* Exact: the product of three 12-bit significands fits in 36 bits.  */
+posit16_t p16_fmm(posit16_t a, posit16_t b, posit16_t c)
+{
+  posit16_t r;
+  unpacked16 ua, ub, uc;
+  uint64_t prod;
+  int top;
+
+  if (a.v == POSIT16_NAR_BITS || b.v == POSIT16_NAR_BITS
+      || c.v == POSIT16_NAR_BITS) {
+    r.v = POSIT16_NAR_BITS;
+    return r;
+  }
+  if (a.v == POSIT16_ZERO_BITS || b.v == POSIT16_ZERO_BITS
+      || c.v == POSIT16_ZERO_BITS) {
+    r.v = POSIT16_ZERO_BITS;
+    return r;
+  }
+  ua = decode16(a.v);
+  ub = decode16(b.v);
+  uc = decode16(c.v);
+  /* Each sig >> 20 is the 12-bit significand with value scale 2^-11.  */
+  prod = (uint64_t)(ua.sig >> 20) * (ub.sig >> 20) * (uc.sig >> 20);
+  top = 63 - clz64(prod);
+  r.v = encode16(ua.sign ^ ub.sign ^ uc.sign,
+                 ua.scale + ub.scale + uc.scale - 33 + top,
+                 prod << (62 - top), 0);
+  return r;
+}
+
+/* ---------- 5.8 Functions of one posit value argument and one integer
+   argument ----------
+
+   n ranges over all of long long, so these cannot be tabulated.  Instead
+   they are evaluated as exp(t) with t = n log(1 + x) or log(x) / n in
+   double-double arithmetic (about 106 bits), which leaves a relative error
+   far below 2^-80.  Rounding that to posit16 is correct unless the exact
+   result is within 2^-70 of a rounding midpoint.  The only way to be that
+   close in practice is to be exactly on it, and an exact result requires
+   a power of a small integer: B^n with B odd can only equal a midpoint's
+   odd part (less than 2^14) when |n| <= 56.  When the double-double value
+   is that close to a midpoint, the code decides exactly, in integers,
+   whether the result is the midpoint.  */
+
+typedef struct {
+  double hi, lo;
+} dd;
+
+static const dd DD_ONE = { 1.0, 0.0 };
+static const dd DD_LN2 = { 0x1.62e42fefa39efp-1, 0x1.abc9e3b39803fp-56 };
+
+static dd dd_make(double hi, double lo)
+{
+  dd r;
+  r.hi = hi;
+  r.lo = lo;
+  return r;
+}
+
+static dd two_sum(double a, double b)
+{
+  double s = a + b, bb = s - a;
+  return dd_make(s, (a - (s - bb)) + (b - bb));
+}
+
+static dd quick_two_sum(double a, double b) /* |a| >= |b| */
+{
+  double s = a + b;
+  return dd_make(s, b - (s - a));
+}
+
+static dd two_prod(double a, double b)
+{
+  double p = a * b;
+  return dd_make(p, fma(a, b, -p));
+}
+
+static dd dd_add(dd a, dd b)
+{
+  dd s = two_sum(a.hi, b.hi), t = two_sum(a.lo, b.lo);
+  s.lo += t.hi;
+  s = quick_two_sum(s.hi, s.lo);
+  s.lo += t.lo;
+  return quick_two_sum(s.hi, s.lo);
+}
+
+static dd dd_neg(dd a)
+{
+  return dd_make(-a.hi, -a.lo);
+}
+
+static dd dd_sub(dd a, dd b)
+{
+  return dd_add(a, dd_neg(b));
+}
+
+static dd dd_mul(dd a, dd b)
+{
+  dd p = two_prod(a.hi, b.hi);
+  p.lo += a.hi * b.lo + a.lo * b.hi;
+  return quick_two_sum(p.hi, p.lo);
+}
+
+static dd dd_mul_d(dd a, double b)
+{
+  dd p = two_prod(a.hi, b);
+  p.lo += a.lo * b;
+  return quick_two_sum(p.hi, p.lo);
+}
+
+static dd dd_div(dd a, dd b)
+{
+  double q1 = a.hi / b.hi, q2, q3;
+  dd r = dd_sub(a, dd_mul_d(b, q1));
+  q2 = r.hi / b.hi;
+  r = dd_sub(r, dd_mul_d(b, q2));
+  q3 = r.hi / b.hi;
+  return dd_add(quick_two_sum(q1, q2), dd_make(q3, 0.0));
+}
+
+static dd dd_from_ll(long long n)
+{
+  /* Both parts are exact in double; the dd sum of two doubles is exact. */
+  long long q = n / 4294967296LL, r = n % 4294967296LL;
+  return two_sum((double)q * 4294967296.0, (double)r);
+}
+
+/* 1/i as double-doubles, i = 2..12 (from MPFR).  */
+static const dd DD_INV[13] = {
+  { 0.0, 0.0 }, { 1.0, 0.0 },
+  { 0x1.0000000000000p-1, 0x0.0p+0 }, /* 1/2 */
+  { 0x1.5555555555555p-2, 0x1.5555555555555p-56 }, /* 1/3 */
+  { 0x1.0000000000000p-2, 0x0.0p+0 }, /* 1/4 */
+  { 0x1.999999999999ap-3, -0x1.999999999999ap-57 }, /* 1/5 */
+  { 0x1.5555555555555p-3, 0x1.5555555555555p-57 }, /* 1/6 */
+  { 0x1.2492492492492p-3, 0x1.2492492492492p-57 }, /* 1/7 */
+  { 0x1.0000000000000p-3, 0x0.0p+0 }, /* 1/8 */
+  { 0x1.c71c71c71c71cp-4, 0x1.c71c71c71c71cp-58 }, /* 1/9 */
+  { 0x1.999999999999ap-4, -0x1.999999999999ap-58 }, /* 1/10 */
+  { 0x1.745d1745d1746p-4, -0x1.745d1745d1746p-59 }, /* 1/11 */
+  { 0x1.5555555555555p-4, 0x1.5555555555555p-58 }, /* 1/12 */
+};
+
+/* 1/(2k+1) as double-doubles, k = 0..20 (from MPFR).  */
+static const dd DD_INV_ODD[21] = {
+  { 0x1.0000000000000p+0, 0x0.0p+0 }, /* 1/1 */
+  { 0x1.5555555555555p-2, 0x1.5555555555555p-56 }, /* 1/3 */
+  { 0x1.999999999999ap-3, -0x1.999999999999ap-57 }, /* 1/5 */
+  { 0x1.2492492492492p-3, 0x1.2492492492492p-57 }, /* 1/7 */
+  { 0x1.c71c71c71c71cp-4, 0x1.c71c71c71c71cp-58 }, /* 1/9 */
+  { 0x1.745d1745d1746p-4, -0x1.745d1745d1746p-59 }, /* 1/11 */
+  { 0x1.3b13b13b13b14p-4, -0x1.3b13b13b13b14p-58 }, /* 1/13 */
+  { 0x1.1111111111111p-4, 0x1.1111111111111p-60 }, /* 1/15 */
+  { 0x1.e1e1e1e1e1e1ep-5, 0x1.e1e1e1e1e1e1ep-61 }, /* 1/17 */
+  { 0x1.af286bca1af28p-5, 0x1.af286bca1af28p-59 }, /* 1/19 */
+  { 0x1.8618618618618p-5, 0x1.8618618618618p-59 }, /* 1/21 */
+  { 0x1.642c8590b2164p-5, 0x1.642c8590b2164p-60 }, /* 1/23 */
+  { 0x1.47ae147ae147bp-5, -0x1.eb851eb851eb8p-61 }, /* 1/25 */
+  { 0x1.2f684bda12f68p-5, 0x1.2f684bda12f68p-59 }, /* 1/27 */
+  { 0x1.1a7b9611a7b96p-5, 0x1.1a7b9611a7b96p-61 }, /* 1/29 */
+  { 0x1.0842108421084p-5, 0x1.0842108421084p-60 }, /* 1/31 */
+  { 0x1.f07c1f07c1f08p-6, -0x1.f07c1f07c1f08p-61 }, /* 1/33 */
+  { 0x1.d41d41d41d41dp-6, 0x1.0750750750750p-60 }, /* 1/35 */
+  { 0x1.bacf914c1bad0p-6, -0x1.bacf914c1bad0p-60 }, /* 1/37 */
+  { 0x1.a41a41a41a41ap-6, 0x1.0690690690690p-60 }, /* 1/39 */
+  { 0x1.8f9c18f9c18fap-6, -0x1.f3831f3831f38p-61 }, /* 1/41 */
+};
+
+/* e^a for |a| <= 41.  a = k ln2 + r, then e^(r/1024) by its Taylor
+   series and ten squarings, carried as expm1 to keep precision.  */
+static dd dd_exp(dd a)
+{
+  double k = floor(a.hi / DD_LN2.hi + 0.5);
+  dd r = dd_sub(a, dd_mul_d(DD_LN2, k)), p = DD_ONE, s;
+
+  r = dd_make(ldexp(r.hi, -10), ldexp(r.lo, -10)); /* |r| < 2^-11 */
+  for (int i = 12; i >= 2; i--)
+    p = dd_add(DD_ONE, dd_mul(dd_mul(r, p), DD_INV[i]));
+  s = dd_mul(r, p); /* expm1(r) */
+  for (int i = 0; i < 10; i++)
+    s = dd_add(dd_mul_d(s, 2.0), dd_mul(s, s)); /* expm1(2r) */
+  s = dd_add(s, DD_ONE);
+  return dd_make(ldexp(s.hi, (int)k), ldexp(s.lo, (int)k));
+}
+
+/* log(a) for e^-41 <= a <= e^41: one Newton step from the double log,
+   x + a e^-x - 1, doubles the precision.  The absolute error is about
+   2^-100; callers only use it where |log a| >= 2^-13.  */
+static dd dd_log(dd a)
+{
+  double x = log(a.hi);
+  dd t = dd_sub(dd_mul(a, dd_exp(dd_make(-x, 0.0))), DD_ONE);
+  return dd_add(dd_make(x, 0.0), t);
+}
+
+/* log(1 + x) with small relative error even for tiny x:
+   2 atanh(u), u = x / (2 + x), for |x| < 1/4 (then u^2 < 0.021).  */
+static dd dd_log1p(double x)
+{
+  dd u, u2, p;
+
+  if (fabs(x) >= 0.25)
+    return dd_log(two_sum(1.0, x)); /* 1 + x is exact as a dd */
+  u = dd_div(dd_make(x, 0.0), two_sum(2.0, x));
+  u2 = dd_mul(u, u);
+  p = DD_INV_ODD[20];
+  for (int k = 19; k >= 0; k--)
+    p = dd_add(DD_INV_ODD[k], dd_mul(u2, p));
+  return dd_mul_d(dd_mul(u, p), 2.0);
+}
+
+/* Value of the rounding midpoint between the positive posits u and u + 1:
+   the 17-bit posit u followed by a 1 bit (Section 4.1).  0 < u < maxPos. */
+static double mid_value16(uint16_t u)
+{
+  uint32_t x = (uint32_t)((((uint32_t)u << 1) | 1) & 0xFFFF) << 16;
+  uint32_t y;
+  int k, r;
+
+  if (x & UINT32_C(0x80000000)) {
+    k = clz32(~x); /* at most 16: bits 15..0 of ~x are 1 */
+    r = k - 1;
+  } else {
+    k = clz32(x);
+    r = -k;
+  }
+  y = x << (k + 1); /* k + 1 <= 17 */
+  return ldexp(1.0 + ldexp((double)(y << 2), -32), 4 * r + (int)(y >> 30));
+}
+
+/* Round a positive double-double y = y.hi + y.lo to posit16.  The value is
+   compared exactly with the midpoints on either side of the posit nearest
+   to y.hi: hi - m is exact when hi and m are close (Sterbenz), and adding
+   lo cannot change the sign of a nonzero sum in any rounding mode, so this
+   does not assume y is normalized to nearest.  If y is within 2^-70 of a
+   midpoint, *ambiguous is set, *mid receives the midpoint and *if_exact
+   the result for an exact tie.  */
+static uint16_t round_dd16(dd y, int *ambiguous, uint16_t *if_exact,
+                           double *mid)
+{
+  uint16_t c = p16_from_double(y.hi).v; /* positive, nearest to y.hi */
+
+  *ambiguous = 0;
+  for (int side = 0; side < 2; side++) {
+    uint16_t lo = side ? c : (uint16_t)(c - 1); /* midpoint lo..lo+1 */
+    double m, d;
+
+    if (lo == 0 || lo == POSIT16_MAXPOS_BITS)
+      continue; /* below minPos or above maxPos: saturation */
+    m = mid_value16(lo);
+    d = (y.hi - m) + y.lo;
+    if (fabs(d) < ldexp(m, -70)) {
+      *ambiguous = 1;
+      *mid = m;
+      *if_exact = (lo & 1) ? (uint16_t)(lo + 1) : lo; /* tie: even */
+      return d > 0 ? (uint16_t)(lo + 1) : lo;
+    }
+    if (side == 0 && d < 0)
+      return lo; /* below the lower midpoint */
+    if (side == 1 && d > 0)
+      return (uint16_t)(lo + 1); /* above the upper midpoint */
+  }
+  return c;
+}
+
+/* Odd form of a positive normal double: v = odd * 2^e.  */
+static void odd_form_double(double v, uint64_t *odd, int *e)
+{
+  uint64_t bits, m;
+  int ex;
+
+  memcpy(&bits, &v, sizeof bits);
+  ex = (int)((bits >> 52) & 0x7FF) - 1075;
+  m = (bits & ((UINT64_C(1) << 52) - 1)) | (UINT64_C(1) << 52);
+  while (!(m & 1)) {
+    m >>= 1;
+    ex++;
+  }
+  *odd = m;
+  *e = ex;
+}
+
+/* Is (b * 2^be)^n == t * 2^te exactly?  b and t odd, n != 0.  */
+static int int_pow_equals(uint64_t b, int be, long long n, uint64_t t, int te)
+{
+  if (n > 0) {
+    uint64_t p = 1;
+    for (long long i = 0; i < n; i++) {
+      if (b > 1 && p > t / b)
+        return 0; /* b^n > t */
+      p *= b;
+      if (b == 1)
+        break;
+    }
+    if (p != t)
+      return 0;
+  } else if (b != 1 || t != 1) {
+    return 0; /* b^n with n < 0 is not an odd integer unless b = 1 */
+  }
+  /* be * n == te, without overflow.  */
+  if (be == 0)
+    return te == 0;
+  return te % be == 0 && te / be == n;
+}
+
+/* Saturate, or evaluate e^t and round.  The result has magnitude e^t; the
+   caller applies the sign and resolves ties.  */
+static uint16_t exp_round16(dd t, int *ambiguous, uint16_t *if_exact,
+                            double *mid)
+{
+  *ambiguous = 0;
+  if (t.hi > 40.0) /* e^40 > maxPos = e^38.8 */
+    return POSIT16_MAXPOS_BITS;
+  if (t.hi < -40.0)
+    return POSIT16_MINPOS_BITS;
+  return round_dd16(dd_exp(t), ambiguous, if_exact, mid);
+}
+
+/* compound(x, n) = (1 + x)^n.  Section 5.1 makes this NaR only at the pole
+   x = -1, n < 0.  For x < -1 the result is real: (1 + x)^n has the sign of
+   (-1)^n.  For n = 0 it is 1 for every real x, including x = -1, because
+   (1 + x)^0 = 1 for all x near -1.  */
+posit16_t p16_compoundn(posit16_t x, long long n)
+{
+  posit16_t c;
+  double xd;
+  int neg, amb;
+  uint16_t r, tie;
+  double mid = 0;
+
+  if (x.v == POSIT16_NAR_BITS) {
+    c.v = POSIT16_NAR_BITS;
+    return c;
+  }
+  if (n == 0) {
+    c.v = POSIT16_ONE_BITS;
+    return c;
+  }
+  if (x.v == 0xC000) { /* x = -1: 0^n */
+    c.v = n > 0 ? POSIT16_ZERO_BITS : POSIT16_NAR_BITS;
+    return c;
+  }
+  xd = p16_to_double(x);
+  neg = xd < -1.0 && (n % 2 != 0);
+  r = exp_round16(dd_mul(xd < -1.0 ? dd_log(two_sum(-1.0, -xd))
+                                   : dd_log1p(xd),
+                         dd_from_ll(n)),
+                  &amb, &tie, &mid);
+  if (amb) {
+    /* 1 + x = (2^k + X) / 2^k for x = X 2^-k, or 1 + X 2^e.  If its odd
+       part exceeds 2^40, no power of it is a midpoint.  */
+    uint64_t X, base_odd, mid_odd;
+    int ex, mid_e, base_e = 0, exact = 0;
+    long long num = 0;
+
+    odd_form16(x.v, &X, &ex);
+    if (ex >= 0 && ex <= 40) {
+      num = 1 + ((x.v & 0x8000) ? -1 : 1) * (long long)(X << ex);
+      base_e = 0;
+      exact = 1;
+    } else if (ex < 0 && ex >= -40) {
+      num = (1LL << -ex) + ((x.v & 0x8000) ? -1 : 1) * (long long)X;
+      base_e = ex;
+      exact = 1;
+    }
+    if (exact) {
+      base_odd = (uint64_t)(num < 0 ? -num : num);
+      while (!(base_odd & 1)) {
+        base_odd >>= 1;
+        base_e++;
+      }
+      odd_form_double(mid, &mid_odd, &mid_e);
+      if (int_pow_equals(base_odd, base_e, n, mid_odd, mid_e))
+        r = tie;
+    }
+  }
+  c.v = neg ? negate_bits16(r) : r;
+  return c;
+}
+
+/* rootn(x, n) = x^(1/n): NaR for n = 0, for x < 0 with n even (complex),
+   and for x = 0 with n < 0 (a pole).  For odd n a negative x has the
+   negative real root.  */
+posit16_t p16_rootn(posit16_t x, long long n)
+{
+  posit16_t c;
+  int neg, amb;
+  uint16_t r, tie;
+  double mid = 0;
+
+  if (x.v == POSIT16_NAR_BITS || n == 0) {
+    c.v = POSIT16_NAR_BITS;
+    return c;
+  }
+  if (x.v == POSIT16_ZERO_BITS) {
+    c.v = n > 0 ? POSIT16_ZERO_BITS : POSIT16_NAR_BITS;
+    return c;
+  }
+  neg = (x.v & 0x8000) != 0;
+  if (neg && n % 2 == 0) {
+    c.v = POSIT16_NAR_BITS;
+    return c;
+  }
+  r = exp_round16(dd_div(dd_log(dd_make(fabs(p16_to_double(x)), 0.0)),
+                         dd_from_ll(n)),
+                  &amb, &tie, &mid);
+  if (amb) {
+    /* x^(1/n) = v  <=>  v^n = |x|.  For posit16 this never finds a tie (a
+       midpoint whose n-th power is a posit would need a short significand,
+       which midpoints only have beyond 2^+-44, where |n| >= 2 overflows);
+       the check is kept so the code does not depend on that argument.  */
+    uint64_t X, mid_odd;
+    int ex, mid_e;
+
+    odd_form16(x.v, &X, &ex);
+    odd_form_double(mid, &mid_odd, &mid_e);
+    if (int_pow_equals(mid_odd, mid_e, n, X, ex))
+      r = tie;
+  }
+  c.v = neg ? negate_bits16(r) : r;
+  return c;
+}
 
 /* ---------- Conversions to and from IEEE 754 float and double ---------- */
 

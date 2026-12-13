@@ -16,7 +16,8 @@ $(LIB): $(OBJS)
 posit.o: posit.c posit.h posit16_elementary.inc
 	$(CC) $(CFLAGS) -c -o $@ posit.c
 
-$(TEST_BIN): test/test_posit.c test/elementary_expected.inc $(LIB) posit.h
+$(TEST_BIN): test/test_posit.c test/elementary_expected.inc \
+            test/elementary_pairs.inc $(LIB) posit.h
 	$(CC) $(CFLAGS) -I. -o $@ test/test_posit.c $(LIB) -lm
 
 test: $(TEST_BIN)
@@ -27,13 +28,14 @@ test: $(TEST_BIN)
 test-exhaustive: $(TEST_BIN)
 	./$(TEST_BIN) 0 --exhaustive
 
-# Compares every result of every elementary function with MPFR and lists
-# the inputs that differ.  Needs Python 3 and gmpy2.
+# Compares every result of every Section 5.5-5.8 function on the test
+# inputs with MPFR and lists the inputs that differ.  Needs Python 3 and gmpy2.
 check-elementary: $(TEST_BIN)
 	python3 tools/gen_elementary.py --check ./$(TEST_BIN)
 
-# Regenerates posit16_elementary.inc and test/elementary_expected.inc.
-# Needs Python 3 and gmpy2.  Only needed if the reference computation in
+# Regenerates posit16_elementary.inc, test/elementary_pairs.inc and
+# test/elementary_expected.inc.  Needs Python 3, gmpy2 and a C compiler;
+# takes a few minutes.  Only needed if the reference computation in
 # tools/gen_elementary.py changes.
 gen-elementary:
 	python3 tools/gen_elementary.py --generate

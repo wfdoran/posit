@@ -33,14 +33,20 @@ This is an early, partial implementation. Implemented so far:
 | `p16_mul(a, b)` | `multiplication` | correctly rounded |
 | `p16_div(a, b)` | `division` | correctly rounded; `x / 0` is NaR |
 | `p16_sqrt(x)` … `p16_atanh(x)` | the 32 elementary functions (§5.5) | correctly rounded; see [Elementary functions](#elementary-functions) |
+| `p16_hypot(a, b)` | `hypot` (§5.6) | correctly rounded |
+| `p16_pow(a, b)` | `pow` (§5.6) | correctly rounded |
+| `p16_atan2(x, y)` | `arcTan2` (§5.6) | correctly rounded; standard argument order, see below |
+| `p16_atan2pi(x, y)` | `arcTan2Pi` (§5.6) | correctly rounded |
+| `p16_fmm(a, b, c)` | `fMM` (§5.7) | `a × b × c` with one rounding |
+| `p16_compoundn(x, n)` | `compound` (§5.8) | `(1 + x)ⁿ`, correctly rounded |
+| `p16_rootn(x, n)` | `rootn` (§5.8) | `x^(1/n)`, correctly rounded |
 | `p16_to_float(a)` | conversion to `float` (§6.5) | exact |
 | `p16_to_double(a)` | conversion to `double` (§6.5) | exact |
 | `p16_from_float(x)` | conversion from `float` (§6.5) | correctly rounded |
 | `p16_from_double(x)` | conversion from `double` (§6.5) | correctly rounded |
 
-The rest of the 2022 standard is still to come: the functions of two and
-three arguments (§5.6–5.8), quire operations, and conversions to and from
-integers and other posit precisions.
+The rest of the 2022 standard is still to come: quire operations, and
+conversions to and from integers and other posit precisions.
 The library is **not yet posit compliant**. Planned work outside the standard
 is listed in [TODO.md](TODO.md).
 
@@ -164,11 +170,59 @@ few ulps. `make test` checks every result on your platform, in all four
 IEEE rounding modes. Do not build `posit.c` with `-ffast-math`, which
 breaks the NaN and infinity handling.
 
+## Functions of two and three arguments
+
+These are the §5.6–5.8 functions. All are correctly rounded for every input.
+
+- **`p16_atan2(x, y)` uses the standard's argument order.** It returns the
+  angle of the point (x, y), in (-π, π]. C's `atan2` takes its arguments
+  the other way round, so `p16_atan2(x, y)` corresponds to C's
+  `atan2(y, x)`. The same goes for `p16_atan2pi`, which returns the angle
+  divided by π, in (-1, 1]. Posits have no signed zero, so the angle of a
+  negative real is +π (or 1), and the angle of (0, 0) is NaR.
+- **`p16_pow(a, b)`** is NaR for `pow(0, 0)`, for `pow(0, b)` with `b < 0`,
+  and for a negative `a` unless `b` is an integer (the result would not be
+  real). `pow(a, 0)` is 1 for every other real `a`. A negative `a` with an
+  integer `b` gives a real result with sign `(-1)ᵇ`.
+- **`p16_compoundn(x, n)`** is `(1 + x)ⁿ`. For `x < -1` it gives the real
+  result, so `p16_compoundn(-3, 3)` is -8. `n = 0` gives 1 for every real
+  `x`, including -1. `x = -1` gives 0 for `n > 0` and NaR for `n < 0`.
+- **`p16_rootn(x, n)`** is NaR for `n = 0`, for a negative `x` with even `n`,
+  and for `x = 0` with `n < 0`.
+- **`p16_hypot` and `p16_fmm`** are computed exactly in integer arithmetic,
+  with one rounding. `p16_fmm(maxPos, maxPos, minPos)` is maxPos exactly:
+  the intermediate product never saturates.
+- **`n` is `long long`**, as in C's `compoundn` and `rootn`. Every value
+  works, including `LLONG_MIN`.
+
+How they are computed:
+
+- `pow`, `atan2` and `atan2pi` use the same method as the one-argument
+  functions: a `double` result from the C math library, rounded once, with
+  a table for the inputs whose exact result lies within 2⁻⁴⁰ of a rounding
+  midpoint.
+  - `tools/scan_hard2.c` runs over all 2³² input pairs to find candidates.
+    MPFR then confirms them.
+  - The pow table holds 663 entries, nearly all exact ties such as
+    `pow(10, 4)` = 10,000, which lies exactly halfway between two posits.
+    The atan2pi table holds 46.
+  - The atan2 table is empty. For very small angles (`|y/x| < 2⁻¹³`,
+    `x > 0`), atan2 is computed exactly from `y/x` instead, because there
+    the double result is too close to `y/x` to round correctly.
+- `compoundn` and `rootn` take an integer `n` of any size, so no table
+  could cover them.
+  - They work in double-double arithmetic (about 100 bits), as `exp(n ×
+    log(1 + x))` and `exp(log(x) / n)`.
+  - When the result falls within 2⁻⁷⁰ of a midpoint, an exact integer test
+    decides whether it is a tie.
+  - Exact ties do happen for `compoundn`; for posit16 `rootn` they turn
+    out to be impossible.
+
 ## Building and testing
 
 ```sh
 make                  # builds libposit.a
-make test             # runs the unit tests (a few seconds)
+make test             # runs the unit tests (under a minute)
 make test-exhaustive  # all 2^32 operand pairs per operation, all 2^32 floats,
                       # and all 2^32 comparison pairs (slow)
 make clean
@@ -177,10 +231,12 @@ make clean
 These two targets need Python 3 and gmpy2; nothing else does:
 
 ```sh
-make check-elementary # compares every elementary function result with MPFR
+make check-elementary # compares every §5.5-5.8 test result with MPFR
                       # and lists any input that differs
-make gen-elementary   # regenerates posit16_elementary.inc and
-                      # test/elementary_expected.inc
+make gen-elementary   # regenerates posit16_elementary.inc,
+                      # test/elementary_pairs.inc and
+                      # test/elementary_expected.inc (also needs a C
+                      # compiler; a few minutes)
 ```
 
 `make test` checks the results against an independent reference implementation
@@ -204,7 +260,15 @@ with the standard's Section 4.1 algorithm. It covers:
 - the 32 elementary functions on all 65,536 inputs each, against hashes of
   the correctly rounded results computed with MPFR by
   `tools/gen_elementary.py`, in every IEEE rounding mode, plus known values
-  for the domain edges, poles, saturation and exact ties.
+  for the domain edges, poles, saturation and exact ties;
+- the §5.6–5.8 functions on fixed input sets, against MPFR hashes in the
+  same way, in every rounding mode:
+  - two-argument functions: every pair from a set of about 280 values, plus
+    2,097,152 random pairs and every table entry;
+  - `fmm`: 5,832 structured triples and 1,048,576 random triples;
+  - `compoundn` and `rootn`: all 65,536 posits for each `n` from -64 to 64
+    and 23 large or extreme `n`, plus 262,144 random `(x, n)` pairs;
+- known values for the §5.6–5.8 special cases.
 
 `test/test_posit N` uses `N` random cases instead of 1,000,000.
 
@@ -218,8 +282,8 @@ round to nearest, ties to the encoding whose last bit is 0, with
 saturation at minPos and maxPos. This is equivalent to the standard's
 algorithm. The arithmetic, basic and comparison functions do no
 floating-point arithmetic, and the float and double conversions work on
-bit patterns. Only the elementary functions use floating point (see
-above).
+bit patterns. Only the elementary functions, `pow`, `atan2`, `atan2pi`,
+`compoundn` and `rootn` use floating point (see above).
 
 ## References
 

@@ -100,6 +100,22 @@ posit16_t p16_asinh(posit16_t x);
 posit16_t p16_acosh(posit16_t x);
 posit16_t p16_atanh(posit16_t x);
 
+/* 5.6 Elementary functions of two posit value arguments */
+/* p16_atan2(x, y) and p16_atan2pi(x, y) use the standard's argument order:
+   the angle of the point (x, y), which is C's atan2(y, x).  */
+posit16_t p16_hypot(posit16_t a, posit16_t b);
+posit16_t p16_pow(posit16_t a, posit16_t b);
+posit16_t p16_atan2(posit16_t a, posit16_t b);
+posit16_t p16_atan2pi(posit16_t a, posit16_t b);
+
+/* 5.7 Functions of three posit value arguments */
+posit16_t p16_fmm(posit16_t a, posit16_t b, posit16_t c);
+
+
+/* 5.8 Functions of one posit value argument and one integer argument */
+posit16_t p16_compoundn(posit16_t x, long long n);
+posit16_t p16_rootn(posit16_t x, long long n);
+
 /* Conversions between posit16 and IEEE 754 float/double (Section 6.5).
 
    float and double must be IEEE 754 binary32 and binary64; posit.c checks
