@@ -1524,6 +1524,113 @@ posit16_t p16_qtop(quire16_t q)
   return r;
 }
 
+/* ---------- 6.4 Conversions to and from integer formats ---------- */
+
+/* The posit rounded to the nearest integer, ties to even, as a signed
+   magnitude: |a| <= maxPos = 2^56, so it fits in 64 bits.  Returns 0 for
+   NaR.  */
+static int round_to_integer16(posit16_t a, int *neg, uint64_t *mag)
+{
+  uint16_t r;
+  unpacked16 u;
+
+  if (a.v == POSIT16_NAR_BITS)
+    return 0;
+  r = p16_nearest(a).v;
+  *neg = 0;
+  *mag = 0;
+  if (r == POSIT16_ZERO_BITS)
+    return 1;
+  u = decode16(r); /* an integer, so 0 <= scale <= 56 */
+  *neg = u.sign;
+  *mag = u.scale <= 31 ? u.sig >> (31 - u.scale)
+                       : (uint64_t)u.sig << (u.scale - 31);
+  return 1;
+}
+
+/* The rounded value if it is in [-2^(bits-1), 2^(bits-1) - 1], else the
+   MSB pattern, which is the type's minimum.  (A value that rounds to the
+   minimum gives the same bits as an error; Section 6.4 allows no other
+   encoding.)  */
+static int64_t to_signed16(posit16_t a, int bits)
+{
+  uint64_t mag, lim = UINT64_C(1) << (bits - 1); /* |minimum| */
+  int neg;
+
+  if (!round_to_integer16(a, &neg, &mag) || mag > lim - !neg)
+    return -(int64_t)(lim - 1) - 1;
+  return neg ? -(int64_t)mag : (int64_t)mag;
+}
+
+/* The rounded value if it is in [0, 2^bits - 1], else the MSB pattern
+   2^(bits-1).  */
+static uint64_t to_unsigned16(posit16_t a, int bits)
+{
+  uint64_t mag, msb = UINT64_C(1) << (bits - 1);
+  int neg;
+
+  if (!round_to_integer16(a, &neg, &mag) || (neg && mag != 0)
+      || (mag >> (bits - 1)) > 1)
+    return msb;
+  return mag;
+}
+
+int8_t p16_to_i8(posit16_t a) { return (int8_t)to_signed16(a, 8); }
+int16_t p16_to_i16(posit16_t a) { return (int16_t)to_signed16(a, 16); }
+int32_t p16_to_i32(posit16_t a) { return (int32_t)to_signed16(a, 32); }
+int64_t p16_to_i64(posit16_t a) { return to_signed16(a, 64); }
+uint8_t p16_to_u8(posit16_t a) { return (uint8_t)to_unsigned16(a, 8); }
+uint16_t p16_to_u16(posit16_t a) { return (uint16_t)to_unsigned16(a, 16); }
+uint32_t p16_to_u32(posit16_t a) { return (uint32_t)to_unsigned16(a, 32); }
+uint64_t p16_to_u64(posit16_t a) { return to_unsigned16(a, 64); }
+
+/* sign * mag rounded per Section 4.1.  */
+static posit16_t from_magnitude16(int neg, uint64_t mag)
+{
+  posit16_t r;
+  int lz;
+
+  if (mag == 0) {
+    r.v = POSIT16_ZERO_BITS;
+    return r;
+  }
+  lz = clz64(mag);
+  mag <<= lz; /* leading 1 at bit 63 */
+  /* Hidden bit at 62: the bit shifted out goes to sticky.  */
+  r.v = encode16(neg, 63 - lz, mag >> 1, (int)(mag & 1));
+  return r;
+}
+
+static posit16_t from_signed16(int64_t x, int bits)
+{
+  uint64_t lim = UINT64_C(1) << (bits - 1);
+  uint64_t mag = x < 0 ? 0 - (uint64_t)x : (uint64_t)x;
+
+  if (x < 0 && mag == lim) { /* MSB set, all other bits 0 */
+    posit16_t r = { .v = POSIT16_NAR_BITS };
+    return r;
+  }
+  return from_magnitude16(x < 0, mag);
+}
+
+static posit16_t from_unsigned16(uint64_t x, int bits)
+{
+  if (x == UINT64_C(1) << (bits - 1)) { /* MSB set, all other bits 0 */
+    posit16_t r = { .v = POSIT16_NAR_BITS };
+    return r;
+  }
+  return from_magnitude16(0, x);
+}
+
+posit16_t p16_from_i8(int8_t x) { return from_signed16(x, 8); }
+posit16_t p16_from_i16(int16_t x) { return from_signed16(x, 16); }
+posit16_t p16_from_i32(int32_t x) { return from_signed16(x, 32); }
+posit16_t p16_from_i64(int64_t x) { return from_signed16(x, 64); }
+posit16_t p16_from_u8(uint8_t x) { return from_unsigned16(x, 8); }
+posit16_t p16_from_u16(uint16_t x) { return from_unsigned16(x, 16); }
+posit16_t p16_from_u32(uint32_t x) { return from_unsigned16(x, 32); }
+posit16_t p16_from_u64(uint64_t x) { return from_unsigned16(x, 64); }
+
 /* ---------- Conversions to and from IEEE 754 float and double ---------- */
 
 #define FLOAT_QNAN_BITS UINT32_C(0x7FC00000)

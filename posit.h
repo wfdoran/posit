@@ -146,6 +146,36 @@ quire16_t p16_qmuladd(quire16_t q, posit16_t a, posit16_t b);
 quire16_t p16_qmulsub(quire16_t q, posit16_t a, posit16_t b);
 posit16_t p16_qtop(quire16_t q);
 
+/* 6.4 Conversion to/from integer formats.
+
+   p16_to_*: the posit is rounded to the nearest integer, ties to even (as
+   p16_nearest).  If that is out of the type's range, or the posit is NaR,
+   the result is the value whose representation has the MSB set and all
+   other bits 0: INT8_MIN ... INT64_MIN, and 0x80, 0x8000, 0x80000000 and
+   0x8000000000000000 for the unsigned types (so a negative posit gives
+   0x80... for an unsigned type, unless it rounds to 0).
+
+   p16_from_*: that same value (MSB set, all other bits 0) converts to NaR,
+   for the unsigned types too: p16_from_u8(128) is NaR.  Every other
+   integer is rounded per Section 4.1, saturating at maxPos.  */
+int8_t p16_to_i8(posit16_t a);
+int16_t p16_to_i16(posit16_t a);
+int32_t p16_to_i32(posit16_t a);
+int64_t p16_to_i64(posit16_t a);
+uint8_t p16_to_u8(posit16_t a);
+uint16_t p16_to_u16(posit16_t a);
+uint32_t p16_to_u32(posit16_t a);
+uint64_t p16_to_u64(posit16_t a);
+
+posit16_t p16_from_i8(int8_t x);
+posit16_t p16_from_i16(int16_t x);
+posit16_t p16_from_i32(int32_t x);
+posit16_t p16_from_i64(int64_t x);
+posit16_t p16_from_u8(uint8_t x);
+posit16_t p16_from_u16(uint16_t x);
+posit16_t p16_from_u32(uint32_t x);
+posit16_t p16_from_u64(uint64_t x);
+
 /* Conversions between posit16 and IEEE 754 float/double (Section 6.5).
 
    float and double must be IEEE 754 binary32 and binary64; posit.c checks

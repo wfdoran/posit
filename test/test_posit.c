@@ -31,6 +31,9 @@
    integer reference (32-bit limbs) whose results are rounded through the
    double reference above, and against add, sub and mul.
 
+   The Section 6.4 integer conversions are checked against rint on the
+   exact double value, and against ref_round on the exact integer.
+
    Usage: test_posit [random-cases] [--exhaustive]
           test_posit --dump NAME  */
 
@@ -1847,6 +1850,246 @@ static void test_quire_sequences(long nseq)
   }
 }
 
+/* ---------- Section 6.4 integer conversions ---------- */
+
+static const struct {
+  const char *name;
+  int bits, is_signed;
+} int_types[] = {
+  { "i8", 8, 1 },  { "i16", 16, 1 }, { "i32", 32, 1 }, { "i64", 64, 1 },
+  { "u8", 8, 0 },  { "u16", 16, 0 }, { "u32", 32, 0 }, { "u64", 64, 0 },
+};
+enum { N_INT_TYPES = sizeof int_types / sizeof int_types[0] };
+
+/* Library posit -> integer, widened.  Signed results are sign-extended
+   into an int64_t and then stored as its bits.  */
+static uint64_t lib_to_int(int t, posit16_t a)
+{
+  switch (t) {
+  case 0: return (uint64_t)(int64_t)p16_to_i8(a);
+  case 1: return (uint64_t)(int64_t)p16_to_i16(a);
+  case 2: return (uint64_t)(int64_t)p16_to_i32(a);
+  case 3: return (uint64_t)p16_to_i64(a);
+  case 4: return p16_to_u8(a);
+  case 5: return p16_to_u16(a);
+  case 6: return p16_to_u32(a);
+  default: return p16_to_u64(a);
+  }
+}
+
+/* x must be in the range of type t.  */
+static uint16_t lib_from_int(int t, uint64_t x)
+{
+  switch (t) {
+  case 0: return p16_from_i8((int8_t)(int64_t)x).v;
+  case 1: return p16_from_i16((int16_t)(int64_t)x).v;
+  case 2: return p16_from_i32((int32_t)(int64_t)x).v;
+  case 3: return p16_from_i64((int64_t)x).v;
+  case 4: return p16_from_u8((uint8_t)x).v;
+  case 5: return p16_from_u16((uint16_t)x).v;
+  case 6: return p16_from_u32((uint32_t)x).v;
+  default: return p16_from_u64(x).v;
+  }
+}
+
+/* The MSB-set pattern of type t, widened like lib_to_int.  */
+static uint64_t int_msb(int t)
+{
+  int bits = int_types[t].bits;
+  if (int_types[t].is_signed)
+    return (uint64_t)(-(int64_t)((UINT64_C(1) << (bits - 1)) - 1) - 1);
+  return UINT64_C(1) << (bits - 1);
+}
+
+/* Reference posit -> integer: round the exact double value to nearest,
+   ties to even (rint in the default rounding mode), then range check.  */
+static uint64_t ref_to_int(int t, uint16_t p)
+{
+  int bits = int_types[t].bits;
+  double v = ref_value(p, 16), r, lo, hi;
+
+  if (isnan(v))
+    return int_msb(t);
+  r = rint(v);
+  if (int_types[t].is_signed) {
+    lo = -ldexp(1.0, bits - 1);
+    hi = ldexp(1.0, bits - 1) - 1; /* exact for bits <= 32; 2^63 is above
+                                      every posit16 anyway */
+  } else {
+    lo = 0;
+    hi = ldexp(1.0, bits) - 1;
+  }
+  if (r < lo || r > hi)
+    return int_msb(t);
+  if (r < 0)
+    return (uint64_t)(int64_t)r;
+  return (uint64_t)r;
+}
+
+/* Reference integer -> posit.  The magnitude is cut to 40 significant bits
+   with the last bit set if anything was cut (round to odd), which keeps
+   every comparison ref_round makes against 13-bit midpoints exact.  */
+static uint16_t ref_from_int(int t, uint64_t x)
+{
+  int neg = int_types[t].is_signed && (int64_t)x < 0;
+  uint64_t mag = neg ? 0 - x : x;
+  int e = 0;
+  double d;
+
+  if (x == int_msb(t))
+    return POSIT16_NAR_BITS;
+  while (mag >> 40) {
+    mag = (mag >> 1) | (mag & 1); /* sticky stays in bit 0 */
+    e++;
+  }
+  d = ldexp((double)mag, e);
+  return ref_round(neg ? -d : d);
+}
+
+static void check_from_int(int t, uint64_t x)
+{
+  uint16_t got = lib_from_int(t, x), want = ref_from_int(t, x);
+  checks++;
+  if (got != want) {
+    failures++;
+    if (failures < 30)
+      printf("  FAIL p16_from_%s(%s%llu) = 0x%04X, expected 0x%04X\n",
+             int_types[t].name,
+             int_types[t].is_signed && (int64_t)x < 0 ? "-" : "",
+             (unsigned long long)(int_types[t].is_signed && (int64_t)x < 0
+                                      ? 0 - x : x),
+             got, want);
+  }
+}
+
+/* Is x in the range of type t?  x is a value as an int64_t (signed) or
+   uint64_t (unsigned).  */
+static int in_range(int t, uint64_t x, int negative)
+{
+  int bits = int_types[t].bits;
+  if (int_types[t].is_signed) {
+    int64_t v = (int64_t)x;
+    if (bits == 64)
+      return 1;
+    return v >= -((int64_t)1 << (bits - 1))
+           && v <= ((int64_t)1 << (bits - 1)) - 1;
+  }
+  return !negative && (bits == 64 || x <= (UINT64_C(1) << bits) - 1);
+}
+
+static void check_from_int_near(int t, uint64_t mag)
+{
+  for (int d = -1; d <= 1; d++)
+    for (int sgn = 0; sgn < 2; sgn++) {
+      uint64_t m = mag + (uint64_t)(int64_t)d, x = sgn ? 0 - m : m;
+      if (int_types[t].is_signed && m > UINT64_C(0x8000000000000000))
+        continue;
+      if (!int_types[t].is_signed && sgn && m != 0)
+        continue;
+      if (in_range(t, x, sgn && m != 0))
+        check_from_int(t, x);
+    }
+}
+
+static void test_int_conversions(long n)
+{
+  uint64_t st = UINT64_C(0x1A7E6E25);
+  const uint16_t NAR = POSIT16_NAR_BITS;
+
+  section("Section 6.4 posit to integer, all posits");
+  for (int t = 0; t < N_INT_TYPES; t++)
+    for (uint32_t i = 0; i < 0x10000; i++) {
+      uint64_t got = lib_to_int(t, PB(i)), want = ref_to_int(t, (uint16_t)i);
+      checks++;
+      if (got != want) {
+        failures++;
+        if (failures < 30)
+          printf("  FAIL p16_to_%s(0x%04X) = 0x%llX, expected 0x%llX\n",
+                 int_types[t].name, i, (unsigned long long)got,
+                 (unsigned long long)want);
+      }
+    }
+
+  section("Section 6.4 integer to posit");
+  for (int t = 0; t < N_INT_TYPES; t++) {
+    int bits = int_types[t].bits;
+    if (bits <= 16) { /* every value */
+      for (uint32_t i = 0; i < (UINT32_C(1) << bits); i++) {
+        uint64_t x = i;
+        if (int_types[t].is_signed && (i >> (bits - 1)))
+          x = (uint64_t)((int64_t)i - ((int64_t)1 << bits));
+        check_from_int(t, x);
+      }
+      continue;
+    }
+    /* Around every integer posit value and every integer midpoint.  */
+    for (uint32_t u = 1; u < 0x8000; u++) {
+      double v = pos_val[u], m = ref_value((u << 1) | 1, 17);
+      if (v >= 1 && v == floor(v) && v < 0x1p63)
+        check_from_int_near(t, (uint64_t)v);
+      if (m >= 1 && m == floor(m) && m < 0x1p63)
+        check_from_int_near(t, (uint64_t)m);
+    }
+    /* The ends of the range.  */
+    check_from_int_near(t, 0);
+    check_from_int_near(t, UINT64_C(1) << (bits - 1));
+    check_from_int_near(t, (UINT64_C(1) << (bits - 1)) - 1);
+    if (!int_types[t].is_signed)
+      check_from_int_near(t, bits == 64 ? UINT64_MAX - 1
+                                        : (UINT64_C(1) << bits) - 2);
+    /* Random values with random bit lengths.  */
+    for (long i = 0; i < n / 4; i++) {
+      uint64_t r = sm_next(&st), len = 1 + sm_next(&st) % (uint64_t)bits;
+      uint64_t x = len == 64 ? r : r & ((UINT64_C(1) << len) - 1);
+      if (int_types[t].is_signed && bits < 64 && len == (uint64_t)bits)
+        x = (uint64_t)((int64_t)(x << (64 - bits)) >> (64 - bits));
+      else if (int_types[t].is_signed && (r >> 63) && bits < 64)
+        x = 0 - x;
+      check_from_int(t, x);
+    }
+  }
+
+  section("Section 6.4 known values");
+  expect_bits("p16_from_u8(128)", p16_from_u8(128).v, NAR);
+  expect_bits("p16_from_i8(-128)", p16_from_i8(INT8_MIN).v, NAR);
+  expect_bits("p16_from_i64(INT64_MIN)", p16_from_i64(INT64_MIN).v, NAR);
+  expect_bits("p16_from_u64(2^63)",
+              p16_from_u64(UINT64_C(1) << 63).v, NAR);
+  expect_bits("p16_from_u64(UINT64_MAX)", p16_from_u64(UINT64_MAX).v,
+              POSIT16_MAXPOS_BITS);
+  expect_bits("p16_from_i64(INT64_MIN + 1)",
+              p16_from_i64(INT64_MIN + 1).v, 0x8001);
+  expect_bits("p16_from_i32(-1)", p16_from_i32(-1).v, P(-1));
+  expect_bits("p16_from_u32(1000)", p16_from_u32(1000).v, P(1000));
+  expect_bits("p16_from_i16(0)", p16_from_i16(0).v, POSIT16_ZERO_BITS);
+  checks += 16;
+  failures += p16_to_i32(PB(P(2.5))) != 2;
+  failures += p16_to_i32(PB(P(3.5))) != 4;
+  failures += p16_to_i32(PB(P(-2.5))) != -2;
+  failures += p16_to_i32(PB(P(-0.25))) != 0;
+  failures += p16_to_u8(PB(P(-0.25))) != 0;
+  failures += p16_to_u8(PB(P(-1))) != 0x80;
+  failures += p16_to_u8(PB(P(255))) != 255;
+  failures += p16_to_u8(PB(P(256))) != 0x80;
+  failures += p16_to_i8(PB(P(127))) != 127;
+  failures += p16_to_i8(PB(P(128))) != INT8_MIN;
+  failures += p16_to_i8(PB(P(-128))) != INT8_MIN;
+  failures += p16_to_i16(PB(POSIT16_NAR_BITS)) != INT16_MIN;
+  failures += p16_to_u16(PB(POSIT16_NAR_BITS)) != 0x8000;
+  failures += p16_to_i64(PB(POSIT16_MAXPOS_BITS)) != INT64_C(1) << 56;
+  failures += p16_to_i32(PB(POSIT16_MAXPOS_BITS)) != INT32_MIN;
+  failures += p16_to_u64(PB(POSIT16_MINPOS_BITS)) != 0;
+}
+
+static void test_int_conversions_all(void)
+{
+  section("Section 6.4 all 32-bit integers to posit");
+  for (uint64_t i = 0; i <= UINT32_MAX; i++) {
+    check_from_int(6, i);
+    check_from_int(2, (uint64_t)(int64_t)(int32_t)(uint32_t)i);
+  }
+}
+
 int main(int argc, char **argv)
 {
   long nrandom = 1000000;
@@ -1883,7 +2126,9 @@ int main(int argc, char **argv)
   test_quire_all_posits();
   test_quire_pairs(nrandom);
   test_quire_sequences(nrandom / 20);
+  test_int_conversions(nrandom);
   if (exhaustive) {
+    test_int_conversions_all();
     test_quire_all_pairs();
     test_all_pairs();
     test_all_floats();

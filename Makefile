@@ -24,8 +24,8 @@ test: $(TEST_BIN)
 	./$(TEST_BIN)
 
 # Checks all 2^32 operand pairs for each arithmetic operation, for the
-# comparisons and for single quire operations, and all 2^32 floats.  Takes
-# a long time (about an hour).
+# comparisons and for single quire operations, all 2^32 floats and all
+# 32-bit integers.  Takes a long time (about an hour).
 test-exhaustive: $(TEST_BIN)
 	./$(TEST_BIN) 0 --exhaustive
 

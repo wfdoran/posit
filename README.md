@@ -46,13 +46,15 @@ This is an early, partial implementation. Implemented so far:
 | `p16_qaddq(q, t)`, `p16_qsubq(q, t)` | `qAddQ`, `qSubQ` (§5.11) | exact; NaR on overflow |
 | `p16_qmuladd(q, a, b)`, `p16_qmulsub(q, a, b)` | `qMulAdd`, `qMulSub` (§5.11) | exact; NaR on overflow |
 | `p16_qtop(q)` | `qToP` (§5.11) | correctly rounded |
+| `p16_to_i8(a)` … `p16_to_u64(a)` | conversion to integers (§6.4) | nearest, ties to even; see [Integer conversions](#integer-conversions) |
+| `p16_from_i8(x)` … `p16_from_u64(x)` | conversion from integers (§6.4) | correctly rounded |
 | `p16_to_float(a)` | conversion to `float` (§6.5) | exact |
 | `p16_to_double(a)` | conversion to `double` (§6.5) | exact |
 | `p16_from_float(x)` | conversion from `float` (§6.5) | correctly rounded |
 | `p16_from_double(x)` | conversion from `double` (§6.5) | correctly rounded |
 
 The rest of the 2022 standard is still to come: conversions to and from
-integers and decimal strings (§6.3, §6.4).
+decimal strings (§6.3).
 The library is **not yet posit compliant**. Planned work outside the standard
 is listed in [TODO.md](TODO.md).
 
@@ -129,6 +131,30 @@ open, and this library settles them as follows.
   format, but it is not one of the standard binary formats, so it is treated
   as optional here (see [TODO.md](TODO.md)). `_Float16` and `__float128` are
   compiler extensions in C11 and are not covered.
+
+## Integer conversions
+
+Section 6.4 asks for conversions to and from every integer format in the
+computing environment. This library covers the C11 exact-width types:
+`int8_t` to `int64_t` and `uint8_t` to `uint64_t`.
+
+- **Rounding to an integer.** The standard says "after rounding" without
+  saying how. Here the posit is rounded to the nearest integer, ties to
+  even, as `p16_nearest` does: `p16_to_i32` of 2.5 is 2 and of 3.5 is 4.
+  This is not C's truncating float-to-int conversion.
+- **Errors.** NaR, or a value outside the type's range after rounding,
+  gives the value whose bit pattern is the MSB alone. For signed types that
+  is the minimum (`INT32_MIN` and so on), so a posit that rounds to exactly
+  the minimum gives the same bits as an error. The standard leaves no other
+  encoding for it.
+- **Unsigned types use the same rule.** The standard does not exempt
+  them, so the MSB pattern is `0x80`, `0x8000`, `0x80000000` or
+  `0x8000000000000000`. A negative posit converts to that pattern unless it
+  rounds to 0, so `p16_to_u8(-1)` is 128 and `p16_to_u8(-0.25)` is 0. In
+  the other direction, `p16_from_u8(128)` and `p16_from_u32(2147483648)`
+  are NaR, just as `p16_from_i8(-128)` is.
+- **Integers to posits** are rounded per §4.1 and saturate: integers above
+  2⁵⁶ give maxPos.
 
 ## Elementary functions
 
@@ -259,8 +285,8 @@ posit16_t dot = p16_qtop(q);  /* x . y, rounded once */
 make                  # builds libposit.a
 make test             # runs the unit tests (under a minute)
 make test-exhaustive  # all 2^32 operand pairs per operation, comparison
-                      # and single quire operation, and all 2^32 floats
-                      # (about an hour)
+                      # and single quire operation, all 2^32 floats and
+                      # all 32-bit integers (about an hour)
 make clean
 ```
 
@@ -316,7 +342,15 @@ with the standard's Section 4.1 algorithm. It covers:
     range and double often, so they reach overflow;
   - known values for exact cancellation, rounding ties broken by bits far
     below the kept bits, the largest quire value, and overflow at both
-    ends.
+    ends;
+- integer conversions:
+  - every posit to all eight integer types, against a reference that
+    rounds the exact value with `rint`;
+  - every 8-bit and 16-bit integer to a posit;
+  - for the 32-bit and 64-bit types, the integers at and one either side of
+    every integer posit value and every integer rounding midpoint, the
+    ends of each range and random integers of random length (all 32-bit
+    integers with `make test-exhaustive`).
 
 `test/test_posit N` uses `N` random cases instead of 1,000,000.
 
