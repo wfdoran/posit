@@ -46,6 +46,8 @@ This is an early, partial implementation. Implemented so far:
 | `p16_qaddq(q, t)`, `p16_qsubq(q, t)` | `qAddQ`, `qSubQ` (§5.11) | exact; NaR on overflow |
 | `p16_qmuladd(q, a, b)`, `p16_qmulsub(q, a, b)` | `qMulAdd`, `qMulSub` (§5.11) | exact; NaR on overflow |
 | `p16_qtop(q)` | `qToP` (§5.11) | correctly rounded |
+| `p16_to_str(s, n, a)` | conversion to a decimal string (§6.3) | shortest string that converts back; see [Decimal strings](#decimal-strings) |
+| `p16_from_str(s, &valid)` | conversion from a decimal string (§6.3) | correctly rounded for any number of digits |
 | `p16_to_i8(a)` … `p16_to_u64(a)` | conversion to integers (§6.4) | nearest, ties to even; see [Integer conversions](#integer-conversions) |
 | `p16_from_i8(x)` … `p16_from_u64(x)` | conversion from integers (§6.4) | correctly rounded |
 | `p16_to_float(a)` | conversion to `float` (§6.5) | exact |
@@ -53,10 +55,10 @@ This is an early, partial implementation. Implemented so far:
 | `p16_from_float(x)` | conversion from `float` (§6.5) | correctly rounded |
 | `p16_from_double(x)` | conversion from `double` (§6.5) | correctly rounded |
 
-The rest of the 2022 standard is still to come: conversions to and from
-decimal strings (§6.3).
-The library is **not yet posit compliant**. Planned work outside the standard
-is listed in [TODO.md](TODO.md).
+Every function and conversion that the 2022 standard requires for a single
+precision is implemented. Conversions between precisions (§6.1) are only
+required once a second precision exists. Planned work outside the
+standard is listed in [TODO.md](TODO.md).
 
 Deviations from the 2022 standard in the implemented functions: none. The
 choices the standard leaves open are listed under
@@ -131,6 +133,53 @@ open, and this library settles them as follows.
   format, but it is not one of the standard binary formats, so it is treated
   as optional here (see [TODO.md](TODO.md)). `_Float16` and `__float128` are
   compiler extensions in C11 and are not covered.
+
+## Decimal strings
+
+Section 6.3 only says that 5 significant decimal digits are enough to
+identify any posit16. It leaves the syntax and the functions open.
+
+**`p16_to_str(s, n, a)`** works like `snprintf`. It writes at most `n`
+bytes including the terminating NUL, truncating if needed. It returns the
+length of the full string, so `p16_to_str(NULL, 0, a)` asks for the
+length.
+- **Shortest output.** It writes the shortest decimal that converts back
+  to exactly `a`. Among those, it picks the one nearest the posit's
+  value, with ties going to an even last digit. So the posit nearest 0.1
+  prints as `0.1`, not `0.099976`.
+- **Digits.** No posit16 needs more than 5 digits, which is §6.3's
+  number.
+- **Format.** Fixed notation is used from 10⁻⁴ up to below 10⁶, and `%g`
+  style exponent notation outside that range: `7e+16` (maxPos), `1e-17`
+  (minPos), `-1.044e+06`. NaR prints as `NaR` and zero as `0`.
+- **Length.** The longest output is 10 characters, so an 11-byte buffer
+  always fits.
+- **Integers in fixed notation.** These can print rounded. For example,
+  131072 = 2¹⁷ prints as `131070`, which converts back to the same posit.
+
+**`p16_from_str(s, &valid)`** accepts the whole string only if it matches
+
+```
+^[ \t\n\v\f\r]*([+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?|NaR)[ \t\n\v\f\r]*$
+```
+
+- **Invalid input:** anything else gives NaR with `valid` set to false.
+  `NaR` itself gives NaR with `valid` set to true. `valid` may be NULL.
+- **Not accepted:** hex floats, `inf` and `nan`.
+- **Locale:** the decimal point is always `.`, whatever the locale.
+- **Correct rounding:** the result is correctly rounded per §4.1 however
+  many digits the input has. `1.000244140625` is exactly halfway between 1
+  and the next posit, so it rounds to the even one, 1. But
+  `1.0002441406250000000001` rounds up.
+- **How:** the decimal value is compared exactly with posit16 midpoints
+  using a small fixed-size bignum. It does not go through `strtod`,
+  because rounding to a double first and then to a posit can round the
+  wrong way.
+- **Long inputs:** digits past the 100th significant one only matter
+  through whether any of them is nonzero. Every posit16 midpoint has
+  at most about 61 significant digits, so this is exact.
+- **Range:** values beyond maxPos or below minPos saturate, so
+  `1e999999999` is maxPos. They are valid input, not NaR.
 
 ## Integer conversions
 
@@ -343,6 +392,17 @@ with the standard's Section 4.1 algorithm. It covers:
   - known values for exact cancellation, rounding ties broken by bits far
     below the kept bits, the largest quire value, and overflow at both
     ends;
+- decimal strings:
+  - `p16_to_str` on all 65,536 posits. Each result must convert back
+    exactly, have the reference's digit count and value (from `printf`
+    and `strtod`), and use the right notation. The tests also cover
+    `snprintf`-style truncation and length queries;
+  - `p16_from_str` on the exact decimal expansion of every posit and every
+    rounding midpoint, both signs: the tie itself, and the same digits
+    nudged just above and just below by a digit 10 places further on.
+    Some of these are padded past 100 digits;
+  - syntax (accepted and rejected strings), saturation, 5,000-digit
+    inputs, and random decimals against `strtod`;
 - integer conversions:
   - every posit to all eight integer types, against a reference that
     rounds the exact value with `rint`;

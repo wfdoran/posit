@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 typedef struct {
   uint16_t v;
@@ -145,6 +146,48 @@ quire16_t p16_qsubq(quire16_t q, quire16_t t);
 quire16_t p16_qmuladd(quire16_t q, posit16_t a, posit16_t b);
 quire16_t p16_qmulsub(quire16_t q, posit16_t a, posit16_t b);
 posit16_t p16_qtop(quire16_t q);
+
+/* 6.3 Conversion to/from string.
+
+   p16_to_str follows the conventions of snprintf with the format
+     string replaced with a posit16_t.
+
+     - write a terminating NUL if size > 0, truncating if needed;
+     
+     - return the length the full string needs, not counting the NUL;
+     
+     - allow s == NULL with size == 0 to ask for the length.
+
+     A buffer of POSIT16_STR_MAX bytes always holds the full string
+     (at most 10 characters plus the NUL).
+
+     The output is the shortest decimal string that converts back to the
+     same posit; among those, the one nearest the posit's value.  It uses
+     fixed notation from 1e-4 to below 1e6 and %g-style exponent notation
+     otherwise ("7e+16").  NaR prints as "NaR" and zero as "0".
+
+   p16_from_str.  The input s is a NUL-terminated string.
+
+     - limited accepted syntax: regular expression for accepted notation
+
+       ^[ \t\n\v\f\r]*([+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?|NaR)[ \t\n\v\f\r]*$
+
+       Any string that does not match this results in a NaR return
+       value and valid set to false.  Otherwise valid is set to true,
+       including for "NaR".  valid may be NULL if you do not want this
+       information.
+
+       Notes: hex float not accepted; "inf" and "nan" not accepted.
+
+     - The value is rounded per Section 4.1, correctly for any number of
+       digits.  Overflows and underflows are rounded to +-maxPos and
+       +-minPos; they are valid input, not NaR.
+ */
+
+#define POSIT16_STR_MAX 11
+
+int p16_to_str(char *s, size_t size, posit16_t a);
+posit16_t p16_from_str(const char *s, bool *valid);
 
 /* 6.4 Conversion to/from integer formats.
 

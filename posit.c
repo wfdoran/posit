@@ -13,6 +13,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 /* The float/double conversions read and write IEEE 754 bit patterns.  */
@@ -1522,6 +1523,376 @@ posit16_t p16_qtop(quire16_t q)
   }
   r.v = encode16(sign, top - Q16_FRAC_BITS, sig, sticky);
   return r;
+}
+
+/* ---------- 6.3 Conversions to and from decimal character strings ---------- */
+
+/* A small fixed-size unsigned bignum, for exact comparisons between a
+   decimal N * 10^q and a dyadic M * 2^e.  In the parser N has at most 101
+   digits (336 bits) and -119 <= q <= 17; midpoints have M < 2^14 and
+   -70 < e < 60.  The largest operand is then below 2^600.  */
+#define BIG_LIMBS 24 /* 768 bits */
+
+typedef struct {
+  uint32_t w[BIG_LIMBS]; /* least significant first */
+  int n;                 /* limbs in use; w[n..] are 0 */
+} big;
+
+static void big_set(big *b, uint64_t x)
+{
+  memset(b->w, 0, sizeof b->w);
+  b->w[0] = (uint32_t)x;
+  b->w[1] = (uint32_t)(x >> 32);
+  b->n = b->w[1] ? 2 : b->w[0] ? 1 : 0;
+}
+
+/* b = b * m + a.  */
+static void big_mul_add(big *b, uint32_t m, uint32_t a)
+{
+  uint64_t c = a;
+  for (int i = 0; i < b->n; i++) {
+    c += (uint64_t)b->w[i] * m;
+    b->w[i] = (uint32_t)c;
+    c >>= 32;
+  }
+  if (c != 0 && b->n < BIG_LIMBS)
+    b->w[b->n++] = (uint32_t)c;
+}
+
+static void big_mul_pow5(big *b, int k)
+{
+  for (; k >= 13; k -= 13)
+    big_mul_add(b, UINT32_C(1220703125), 0); /* 5^13 */
+  if (k > 0) {
+    uint32_t m = 1;
+    while (k-- > 0)
+      m *= 5;
+    big_mul_add(b, m, 0);
+  }
+}
+
+static void big_shl(big *b, int bits)
+{
+  int limbs = bits / 32, r = bits % 32;
+
+  if (b->n == 0 || bits == 0)
+    return;
+  for (int i = b->n - 1 + limbs + 1; i >= 0; i--) {
+    uint64_t hi = (i - limbs < b->n && i - limbs >= 0) ? b->w[i - limbs] : 0;
+    uint64_t lo = (i - limbs - 1 >= 0 && i - limbs - 1 < b->n)
+                      ? b->w[i - limbs - 1]
+                      : 0;
+    uint32_t v = (uint32_t)((hi << r) | (r ? lo >> (32 - r) : 0));
+    if (i < BIG_LIMBS)
+      b->w[i] = v;
+  }
+  b->n += limbs + 1;
+  if (b->n > BIG_LIMBS)
+    b->n = BIG_LIMBS;
+  while (b->n > 0 && b->w[b->n - 1] == 0)
+    b->n--;
+}
+
+static int big_cmp(const big *a, const big *b)
+{
+  if (a->n != b->n)
+    return a->n < b->n ? -1 : 1;
+  for (int i = a->n - 1; i >= 0; i--)
+    if (a->w[i] != b->w[i])
+      return a->w[i] < b->w[i] ? -1 : 1;
+  return 0;
+}
+
+/* Sign of N * 10^q - M * 2^e, for N, M > 0.  */
+static int cmp_dec_bin(const big *n, int q, uint64_t m, int e)
+{
+  big l = *n, r;
+  int t = q < e ? q : e;
+
+  big_set(&r, m);
+  if (q > 0)
+    big_mul_pow5(&l, q); /* N 10^q = N 5^q 2^q */
+  else
+    big_mul_pow5(&r, -q); /* times 5^-q on both sides */
+  big_shl(&l, q - t);
+  big_shl(&r, e - t);
+  return big_cmp(&l, &r);
+}
+
+/* The midpoint between the positive posits u and u + 1 as M * 2^e.  */
+static void mid_dyadic16(uint16_t u, uint64_t *m, int *e)
+{
+  int ex;
+  double f = frexp(mid_value16(u), &ex); /* exact: 13 bits */
+  *m = (uint64_t)ldexp(f, 53);
+  *e = ex - 53;
+}
+
+/* N * 10^q > 0 rounded to a positive posit per Section 4.1.  guess is an
+   approximation of the value, used only as a starting point.  */
+static uint16_t round_decimal16(const big *n, int q, double guess)
+{
+  uint16_t c = p16_from_double(guess).v; /* in [minPos, maxPos] */
+  uint64_t m;
+  int e, r;
+
+  for (;;) {
+    if (c > POSIT16_MINPOS_BITS) {
+      mid_dyadic16((uint16_t)(c - 1), &m, &e);
+      r = cmp_dec_bin(n, q, m, e);
+      if (r < 0) {
+        c--;
+        continue;
+      }
+      if (r == 0)
+        return (c & 1) ? (uint16_t)(c - 1) : c; /* tie: even */
+    }
+    if (c < POSIT16_MAXPOS_BITS) {
+      mid_dyadic16(c, &m, &e);
+      r = cmp_dec_bin(n, q, m, e);
+      if (r > 0) {
+        c++;
+        continue;
+      }
+      if (r == 0)
+        return (c & 1) ? (uint16_t)(c + 1) : c;
+    }
+    return c;
+  }
+}
+
+static int is_space(char c)
+{
+  return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f'
+         || c == '\r';
+}
+
+static int is_digit(char c)
+{
+  return c >= '0' && c <= '9';
+}
+
+#define DEC_DIGITS 100 /* significant digits kept exactly */
+#define EXP_CLAMP 1000000L
+
+posit16_t p16_from_str(const char *s, bool *valid)
+{
+  posit16_t r = { .v = POSIT16_NAR_BITS };
+  big n;
+  int neg = 0, sticky = 0, ndig = 0, nlead = 0, any = 0;
+  long q = 0, ex = 0;
+  uint64_t lead = 0; /* the first 19 significant digits, for the guess */
+  bool ok = false;
+
+  big_set(&n, 0);
+  while (is_space(*s))
+    s++;
+  if (s[0] == 'N' && s[1] == 'a' && s[2] == 'R') {
+    s += 3;
+    ok = true; /* r is NaR */
+    goto tail;
+  }
+  if (*s == '+' || *s == '-')
+    neg = *s++ == '-';
+  for (int point = 0;; s++) {
+    if (*s == '.' && !point) {
+      point = 1;
+      continue;
+    }
+    if (!is_digit(*s))
+      break;
+    any = 1;
+    if (ndig == 0 && *s == '0') { /* leading zero */
+      q -= point;
+      continue;
+    }
+    if (ndig < DEC_DIGITS) {
+      big_mul_add(&n, 10, (uint32_t)(*s - '0'));
+      if (nlead < 19) {
+        lead = 10 * lead + (uint64_t)(*s - '0');
+        nlead++;
+      }
+      ndig++;
+      q -= point;
+    } else {
+      sticky |= *s != '0';
+      q += !point;
+    }
+    if (q < -EXP_CLAMP)
+      q = -EXP_CLAMP; /* only reached by absurdly long inputs */
+    if (q > EXP_CLAMP)
+      q = EXP_CLAMP;
+  }
+  if (!any)
+    goto done; /* no digits: invalid */
+  if (*s == 'e' || *s == 'E') {
+    int eneg = 0, edig = 0;
+    s++;
+    if (*s == '+' || *s == '-')
+      eneg = *s++ == '-';
+    for (; is_digit(*s); s++, edig++)
+      if (ex < EXP_CLAMP)
+        ex = 10 * ex + (*s - '0');
+    if (!edig)
+      goto done;
+    q += eneg ? -ex : ex;
+  }
+  ok = true;
+  if (ndig == 0) {
+    r.v = POSIT16_ZERO_BITS;
+  } else {
+    long mag; /* the value is in [10^mag, 10^(mag+1)) */
+    if (sticky) { /* a digit 1 below the kept digits stands for the rest */
+      big_mul_add(&n, 10, 1);
+      ndig++;
+      q--;
+    }
+    mag = q + ndig - 1;
+    if (mag >= 18) /* above 10^18 > maxPos */
+      r.v = POSIT16_MAXPOS_BITS;
+    else if (mag <= -19) /* below 10^-18 < minPos */
+      r.v = POSIT16_MINPOS_BITS;
+    else
+      r.v = round_decimal16(&n, (int)q,
+                            (double)lead * pow(10.0, (double)(mag - nlead + 1)));
+    if (neg)
+      r.v = negate_bits16(r.v);
+  }
+tail:
+  while (is_space(*s))
+    s++;
+  if (*s != '\0') {
+    ok = false;
+    r.v = POSIT16_NAR_BITS;
+  }
+done:
+  if (!ok)
+    r.v = POSIT16_NAR_BITS;
+  if (valid)
+    *valid = ok;
+  return r;
+}
+
+/* x = M * 2^e > 0 rounded to the shortest decimal D * 10^q (D with at most
+   five digits, or more if ever needed) that converts back to the posit p.
+   Among the shortest, the nearest to x; ties to an even last digit.  */
+static void shortest16(uint16_t p, uint64_t m, int e, double x, uint64_t *d,
+                       int *q)
+{
+  big one, t;
+  int k = (int)floor(log10(x));
+
+  /* Make 10^k <= x < 10^(k+1) exactly.  */
+  big_set(&one, 1);
+  while (cmp_dec_bin(&one, k, m, e) > 0)
+    k--;
+  while (cmp_dec_bin(&one, k + 1, m, e) <= 0)
+    k++;
+
+  for (int nd = 1;; nd++) {
+    int qq = k - nd + 1;
+    uint64_t f = (uint64_t)floor(x / pow(10.0, qq)), c;
+    int okf, okc;
+
+    /* Make f * 10^qq <= x < (f + 1) * 10^qq exactly.  */
+    for (;;) {
+      big_set(&t, f);
+      if (f > 0 && cmp_dec_bin(&t, qq, m, e) > 0) {
+        f--;
+        continue;
+      }
+      big_set(&t, f + 1);
+      if (cmp_dec_bin(&t, qq, m, e) <= 0) {
+        f++;
+        continue;
+      }
+      break;
+    }
+    big_set(&t, f);
+    if (cmp_dec_bin(&t, qq, m, e) == 0) { /* x is exactly f * 10^qq */
+      *d = f;
+      *q = qq;
+      return;
+    }
+    c = f + 1;
+    okf = f > 0 && round_decimal16(&t, qq, (double)f * pow(10.0, qq)) == p;
+    big_set(&t, c);
+    okc = round_decimal16(&t, qq, (double)c * pow(10.0, qq)) == p;
+    if (okf && okc) { /* the nearer, comparing x with (f + 1/2) 10^qq */
+      int r;
+      big_set(&t, 10 * f + 5);
+      r = cmp_dec_bin(&t, qq - 1, m, e);
+      okf = r > 0 || (r == 0 && f % 2 == 0);
+      okc = !okf;
+    }
+    if (okf || okc) {
+      *d = okf ? f : c;
+      *q = qq;
+      return;
+    }
+  }
+}
+
+int p16_to_str(char *s, size_t size, posit16_t a)
+{
+  char buf[40], digits[24];
+  int len = 0, nd, k;
+
+  if (a.v == POSIT16_NAR_BITS) {
+    len = sprintf(buf, "NaR");
+  } else if (a.v == POSIT16_ZERO_BITS) {
+    len = sprintf(buf, "0");
+  } else {
+    uint16_t p = (a.v & 0x8000) ? negate_bits16(a.v) : a.v;
+    unpacked16 u = decode16(p);
+    uint64_t d;
+    int q;
+
+    /* 12 significant bits: value = (sig >> 20) * 2^(scale - 11).  */
+    shortest16(p, u.sig >> 20, u.scale - 11, p16_to_double((posit16_t){ p }),
+               &d, &q);
+    while (d % 10 == 0) {
+      d /= 10;
+      q++;
+    }
+    nd = sprintf(digits, "%llu", (unsigned long long)d);
+    k = q + nd - 1; /* value = d.ddd * 10^k */
+    if (a.v & 0x8000)
+      buf[len++] = '-';
+    if (k >= -4 && k <= 5) { /* fixed notation, like %g */
+      if (k >= 0) {
+        for (int i = 0; i <= k; i++)
+          buf[len++] = i < nd ? digits[i] : '0';
+        if (nd > k + 1) {
+          buf[len++] = '.';
+          for (int i = k + 1; i < nd; i++)
+            buf[len++] = digits[i];
+        }
+      } else {
+        buf[len++] = '0';
+        buf[len++] = '.';
+        for (int i = 0; i < -k - 1; i++)
+          buf[len++] = '0';
+        for (int i = 0; i < nd; i++)
+          buf[len++] = digits[i];
+      }
+    } else { /* d.ddde+kk */
+      buf[len++] = digits[0];
+      if (nd > 1) {
+        buf[len++] = '.';
+        for (int i = 1; i < nd; i++)
+          buf[len++] = digits[i];
+      }
+      len += sprintf(buf + len, "e%c%02d", k < 0 ? '-' : '+', k < 0 ? -k : k);
+    }
+    buf[len] = '\0';
+  }
+  if (size > 0) {
+    size_t n = (size_t)len < size - 1 ? (size_t)len : size - 1;
+    memcpy(s, buf, n);
+    s[n] = '\0';
+  }
+  return len;
 }
 
 /* ---------- 6.4 Conversions to and from integer formats ---------- */

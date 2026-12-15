@@ -2090,6 +2090,296 @@ static void test_int_conversions_all(void)
   }
 }
 
+/* ---------- Section 6.3 decimal strings ---------- */
+
+/* Reference: a decimal with at most a few digits is never within 2^-53
+   (relative) of a posit16 midpoint unless it is exactly on it, so
+   strtod followed by ref_round rounds such strings correctly.  */
+static uint16_t ref_parse_short(const char *s)
+{
+  return ref_round(strtod(s, NULL));
+}
+
+/* Significant digits in a formatted number.  */
+static int sig_digits(const char *s)
+{
+  int n = 0, started = 0, trailing = 0;
+  for (; *s && *s != 'e'; s++) {
+    if (*s < '0' || *s > '9')
+      continue;
+    if (*s != '0')
+      started = 1;
+    if (!started)
+      continue;
+    n++;
+    trailing = *s == '0' ? trailing + 1 : 0;
+  }
+  return n - trailing;
+}
+
+/* The reference shortest round-trip string's value and digit count:
+   the nearest nd-digit decimal (printf rounds exactly, ties to even), or
+   failing that its other neighbour, for the smallest nd that works.  */
+static double ref_shortest(uint16_t p, int *ndigits, int *exp10)
+{
+  double x = fabs(ref_value(p, 16));
+  char b[64];
+
+  for (int nd = 1; nd <= 17; nd++) {
+    double v, w, step;
+    int e;
+    snprintf(b, sizeof b, "%.*e", nd - 1, x);
+    v = strtod(b, NULL);
+    e = atoi(strchr(b, 'e') + 1);
+    step = pow(10.0, e - nd + 1);
+    if (ref_round(v) == p) {
+      *ndigits = nd;
+      *exp10 = e;
+      return v;
+    }
+    /* the other neighbour, computed exactly as digits * 10^(e-nd+1) */
+    {
+      long long dig = llround(v / step) + (x > v ? 1 : -1);
+      snprintf(b, sizeof b, "%llde%d", dig, e - nd + 1);
+      w = strtod(b, NULL);
+      if (ref_round(w) == p) {
+        snprintf(b, sizeof b, "%.*e", nd - 1, w);
+        *ndigits = nd;
+        *exp10 = atoi(strchr(b, 'e') + 1);
+        return w;
+      }
+    }
+    (void)step;
+  }
+  *ndigits = 0;
+  *exp10 = 0;
+  return 0;
+}
+
+static void test_to_str(void)
+{
+  char b[64];
+  long bad = 0;
+  int longest = 0;
+
+  section("Section 6.3 p16_to_str on all posits");
+  for (uint32_t i = 0; i < 0x10000; i++) {
+    uint16_t p = (uint16_t)i, back;
+    bool valid;
+    int len = p16_to_str(b, sizeof b, PB(p));
+
+    checks++;
+    if (len != (int)strlen(b) || len > 10) {
+      failures++;
+      printf("  FAIL p16_to_str(0x%04X) = \"%s\", length %d\n", p, b, len);
+      continue;
+    }
+    if (len > longest)
+      longest = len;
+    back = p16_from_str(b, &valid).v;
+    checks++;
+    if (back != p || !valid) {
+      failures++;
+      printf("  FAIL p16_from_str(p16_to_str(0x%04X) = \"%s\") = 0x%04X\n",
+             p, b, back);
+      continue;
+    }
+    if (p == POSIT16_NAR_BITS || p == 0) {
+      checks++;
+      if (strcmp(b, p ? "NaR" : "0") != 0) {
+        failures++;
+        printf("  FAIL p16_to_str(0x%04X) = \"%s\"\n", p, b);
+      }
+      continue;
+    }
+    {
+      int nd, e;
+      double want = ref_shortest(p & 0x8000 ? (uint16_t)(0u - p) : p, &nd, &e);
+      double got = fabs(strtod(b, NULL));
+      int expo = strchr(b, 'e') != NULL;
+      checks += 3;
+      if (ref_parse_short(b) != p || got != want || sig_digits(b) != nd
+          || expo != (e < -4 || e > 5) || ((p & 0x8000) != 0) != (b[0] == '-')) {
+        failures++;
+        if (bad++ < 10)
+          printf("  FAIL p16_to_str(0x%04X) = \"%s\", expected the value "
+                 "%.17g with %d digits\n", p, b, want, nd);
+      }
+    }
+  }
+  checks++;
+  if (longest != 10) { /* such as "-1.044e+06" */
+    failures++;
+    printf("  FAIL longest string has %d characters, expected 10\n", longest);
+  }
+
+  /* snprintf conventions.  */
+  {
+    posit16_t x = PB(0x8001); /* "-7e+16" */
+    char t[8] = "zzzzzzz";
+    checks += 5;
+    failures += p16_to_str(NULL, 0, x) != 6;
+    failures += p16_to_str(t, 1, x) != 6 || t[0] != '\0' || t[1] != 'z';
+    failures += p16_to_str(t, 4, x) != 6 || strcmp(t, "-7e") != 0;
+    failures += p16_to_str(t, 7, x) != 6 || strcmp(t, "-7e+16") != 0;
+    failures += p16_to_str(t, sizeof t, PB(P(0.1))) != 3
+                || strcmp(t, "0.1") != 0;
+  }
+}
+
+static void expect_parse(const char *s, uint16_t want, bool want_valid)
+{
+  bool valid = !want_valid;
+  uint16_t got = p16_from_str(s, &valid).v;
+  checks++;
+  if (got != want || valid != want_valid) {
+    failures++;
+    if (failures < 40)
+      printf("  FAIL p16_from_str(\"%.60s%s\") = 0x%04X (valid %d), "
+             "expected 0x%04X (valid %d)\n", s, strlen(s) > 60 ? "..." : "",
+             got, (int)valid, want, (int)want_valid);
+  }
+}
+
+/* The exact decimal expansion of a double holding a short dyadic, as an
+   integer digit string and a power of ten: value = digits * 10^*e.  */
+static void exact_decimal(double v, char *digits, int *e)
+{
+  char b[128], *p = digits;
+  int n;
+
+  snprintf(b, sizeof b, "%.90e", v); /* exact: at most ~65 digits needed */
+  *p++ = b[0];
+  for (char *c = b + 2; *c != 'e'; c++)
+    *p++ = *c;
+  *p = '\0';
+  *e = atoi(strchr(b, 'e') + 1) - 90;
+  n = (int)strlen(digits);
+  while (n > 1 && digits[n - 1] == '0') {
+    digits[--n] = '\0';
+    ++*e;
+  }
+}
+
+static void test_from_str(long nrandom)
+{
+  static char big[12000];
+  char digits[128], b[400];
+  const uint16_t NAR = POSIT16_NAR_BITS, ONE = POSIT16_ONE_BITS,
+                 MAXP = POSIT16_MAXPOS_BITS, MINP = POSIT16_MINPOS_BITS;
+  uint64_t st = UINT64_C(0xDEC1AA1);
+  int e;
+
+  section("Section 6.3 p16_from_str syntax");
+  {
+    static const char *good[] = { "0", "-0", "+0", "007", "1.", ".5", "1e5",
+                                  "+1.5e-3", "1E+20", "  42", "42  ",
+                                  " \t\n\v\f\r1\r\n", "0.000", "00.00e00",
+                                  "1e-0", "5e+003" };
+    static const char *bad[] = { "", " ", ".", "+", "-", "e5", "1e", "1e+",
+                                 "+-1", "1.2.3", "inf", "nan", "-NaR",
+                                 "+NaR", "nar", "NAR", "NaR1", "0x1p3",
+                                 "1,5", "1_000", "1.5abc", "1 2", "1e5.5",
+                                 "--1", "1e--1", ". 5", "1 e5" };
+    for (size_t i = 0; i < sizeof good / sizeof good[0]; i++)
+      expect_parse(good[i], ref_parse_short(good[i]), true);
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+      expect_parse(bad[i], NAR, false);
+    expect_parse("NaR", NAR, true);
+    expect_parse("  NaR \n", NAR, true);
+    checks++;
+    failures += p16_from_str("2", NULL).v != P(2); /* valid may be NULL */
+  }
+
+  section("Section 6.3 p16_from_str range and long inputs");
+  expect_parse("1e18", MAXP, true);
+  expect_parse("-1e18", 0x8001, true);
+  expect_parse("1e999999999999999999999", MAXP, true);
+  expect_parse("1e-18", MINP, true);
+  expect_parse("-1e-999999999999999999999", 0xFFFF, true);
+  expect_parse("0e999999999999999999999", 0, true);
+  expect_parse("72057594037927936", MAXP, true);
+  expect_parse("1.3877787807814457e-17", MINP, true);
+  /* "1" then 5000 zeros, scaled back to 1; and the same with the digit
+     far after the point.  */
+  strcpy(big, "1");
+  memset(big + 1, '0', 5000);
+  strcpy(big + 5001, "e-5000");
+  expect_parse(big, ONE, true);
+  big[5001] = '\0';
+  expect_parse(big, MAXP, true);
+  strcpy(big, "0.");
+  memset(big + 2, '0', 5000);
+  strcpy(big + 5002, "1e5001");
+  expect_parse(big, ONE, true);
+  big[5003] = '\0';
+  expect_parse(big, MINP, true);
+
+  section("Section 6.3 p16_from_str at every posit and midpoint");
+  for (uint32_t u = 1; u < 0x7FFF; u++) {
+    uint16_t lo = (uint16_t)u, hi = (uint16_t)(u + 1);
+    uint16_t even = (lo & 1) ? hi : lo;
+    int n;
+
+    for (int sgn = 0; sgn < 2; sgn++) {
+      const char *sign = sgn ? "-" : "";
+#define S(x) (sgn ? (uint16_t)(0u - (x)) : (x))
+      /* the posit itself, and just above it */
+      exact_decimal(pos_val[u], digits, &e);
+      snprintf(b, sizeof b, "%s%se%d", sign, digits, e);
+      expect_parse(b, S(lo), true);
+      snprintf(b, sizeof b, "%s%s0000000001e%d", sign, digits, e - 10);
+      expect_parse(b, S(lo), true);
+      /* the midpoint: a tie, then just above and just below it */
+      exact_decimal(ref_value((u << 1) | 1, 17), digits, &e);
+      snprintf(b, sizeof b, "%s%se%d", sign, digits, e);
+      expect_parse(b, S(even), true);
+      snprintf(b, sizeof b, "%s%s0000000001e%d", sign, digits, e - 10);
+      expect_parse(b, S(hi), true);
+      n = (int)strlen(digits);
+      digits[n - 1]--; /* last digit is nonzero */
+      snprintf(b, sizeof b, "%s%s9999999999e%d", sign, digits, e - 10);
+      expect_parse(b, S(lo), true);
+      digits[n - 1]++;
+      /* far beyond the 100 kept digits: zeros keep the tie, a 1 breaks it */
+      if (u % 64 == 0) {
+        char z[260];
+        memset(z, '0', 250);
+        z[250] = '\0';
+        snprintf(big, sizeof big, "%s%s%se%d", sign, digits, z, e - 250);
+        expect_parse(big, S(even), true);
+        snprintf(big, sizeof big, "%s%s%s1e%d", sign, digits, z, e - 251);
+        expect_parse(big, S(hi), true);
+      }
+#undef S
+    }
+  }
+
+  section("Section 6.3 p16_from_str random decimals");
+  for (long i = 0; i < nrandom / 4; i++) {
+    int nd = 1 + (int)(sm_next(&st) % 25), ex = (int)(sm_next(&st) % 60) - 35;
+    int len = 0;
+    double y;
+    uint16_t want;
+    if (sm_next(&st) & 1)
+      b[len++] = '-';
+    for (int k = 0; k < nd; k++) {
+      if (k == 1 && (sm_next(&st) & 1))
+        b[len++] = '.';
+      b[len++] = (char)('0' + sm_next(&st) % 10);
+    }
+    snprintf(b + len, sizeof b - (size_t)len, "e%d", ex);
+    y = strtod(b, NULL);
+    want = ref_round(y);
+    /* Skip the rare strings too close to a midpoint for strtod's double
+       to decide; the midpoint tests above cover those exactly.  */
+    if (ref_round(y * (1 + 0x1p-40)) != want
+        || ref_round(y * (1 - 0x1p-40)) != want)
+      continue;
+    expect_parse(b, want, true);
+  }
+}
+
 int main(int argc, char **argv)
 {
   long nrandom = 1000000;
@@ -2127,6 +2417,8 @@ int main(int argc, char **argv)
   test_quire_pairs(nrandom);
   test_quire_sequences(nrandom / 20);
   test_int_conversions(nrandom);
+  test_to_str();
+  test_from_str(nrandom);
   if (exhaustive) {
     test_int_conversions_all();
     test_quire_all_pairs();
