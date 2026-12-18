@@ -54,6 +54,8 @@ This is an early, partial implementation. Implemented so far:
 | `p16_to_double(a)` | conversion to `double` (§6.5) | exact |
 | `p16_from_float(x)` | conversion from `float` (§6.5) | correctly rounded |
 | `p16_from_double(x)` | conversion from `double` (§6.5) | correctly rounded |
+| `p16_to_long_double(a)` | conversion to `long double` (§6.5) | exact |
+| `p16_from_long_double(x)` | conversion from `long double` (§6.5) | correctly rounded |
 
 Every function and conversion that the 2022 standard requires for a single
 precision is implemented. Conversions between precisions (§6.1) are only
@@ -126,13 +128,26 @@ open, and this library settles them as follows.
   `p16_from_double(1e300)` is maxPos and `p16_from_double(1e-300)` is
   minPos. Only infinities and NaNs give NaR, and only ±0.0 gives zero. All float and double
   subnormals are below minPos, so they become ±minPos.
-- **Other float types.** Section 6.5 covers "the IEEE Std 754 float formats
-  supported in the computing environment". This library reads that as the
-  standard binary formats C provides, `float` and `double`. On x86-64,
-  `long double` is the 80-bit x87 format. IEEE 754 allows it as an extended
-  format, but it is not one of the standard binary formats, so it is treated
-  as optional here (see [TODO.md](TODO.md)). `_Float16` and `__float128` are
-  compiler extensions in C11 and are not covered.
+- **`long double`.** Section 6.5 covers "the IEEE Std 754 float formats
+  supported in the computing environment". On x86-64, `long double` is the
+  80-bit x87 extended format, which IEEE 754 allows as an extended format.
+  So this library converts it too, with `p16_to_long_double` and
+  `p16_from_long_double`.
+  - **Formats.** `long double` differs between platforms: x87 extended,
+    IEEE binary128 (AArch64 Linux), IBM double-double (PowerPC) or plain
+    `double` (MSVC, 32-bit ARM). These two functions use only `frexpl`
+    and `ldexpl`, not bit patterns, so they work with all of them.
+  - **Rounding.** `p16_from_long_double` rounds from the full significand
+    once. Converting to `double` first would round twice: an x87 value one
+    ulp above a posit16 midpoint becomes the midpoint as a `double`, then
+    rounds the wrong way.
+  - **Environment.** The result does not depend on the rounding mode.
+    Unlike the `float` and `double` conversions, these are not
+    bit-pattern code, so they may raise the inexact exception.
+  - **NaN.** NaR converts to a positive quiet NaN.
+  - **Tested here:** only the x87 format.
+- **Other float types.** `_Float16` and `__float128` are compiler
+  extensions in C11 and are not covered.
 
 ## Decimal strings
 
@@ -368,6 +383,9 @@ with the standard's Section 4.1 algorithm. It covers:
 - float and double to posit at, and one ulp either side of, every posit and
   every rounding midpoint, plus infinities, NaNs, signed zeros, subnormals and
   1,000,000 random inputs;
+- the same for `long double`. The reference compares exactly in
+  `long double`, the midpoint cases are repeated in every rounding mode,
+  and there are values beyond the range of `double`;
 - the 32 elementary functions on all 65,536 inputs each, against hashes of
   the correctly rounded results computed with MPFR by
   `tools/gen_elementary.py`, in every IEEE rounding mode, plus known values

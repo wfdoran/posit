@@ -2116,3 +2116,38 @@ posit16_t p16_from_double(double x)
   c.v = encode16(sign, scale, sig, 0);
   return c;
 }
+
+/* ---------- Conversions to and from long double ---------- */
+
+long double p16_to_long_double(posit16_t a)
+{
+  return (long double)p16_to_double(a); /* exact; NaR stays a quiet NaN */
+}
+
+posit16_t p16_from_long_double(long double x)
+{
+  posit16_t c;
+  long double m, t;
+  uint64_t hi;
+  int e, sign;
+
+  if (isnan(x) || isinf(x)) {
+    c.v = POSIT16_NAR_BITS;
+    return c;
+  }
+  if (x == 0.0L) {
+    c.v = POSIT16_ZERO_BITS;
+    return c;
+  }
+  sign = x < 0.0L;
+  m = frexpl(sign ? -x : x, &e); /* exact: x = m 2^e, 1/2 <= m < 1 */
+  /* t = m 2^63 is in [2^62, 2^63), exactly.  Its integer part becomes the
+     significand with the hidden bit at 62; any fraction (formats with more
+     than 63 significand bits) is the sticky bit.  The conversion to an
+     integer truncates and the subtraction is exact, so neither depends
+     on the rounding mode.  */
+  t = ldexpl(m, 63);
+  hi = (uint64_t)t;
+  c.v = encode16(sign, e - 1, hi, t - (long double)hi != 0.0L);
+  return c;
+}

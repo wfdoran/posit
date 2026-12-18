@@ -2380,6 +2380,164 @@ static void test_from_str(long nrandom)
   }
 }
 
+/* ---------- Section 6.5 long double ---------- */
+
+/* Reference long double -> posit: posit values and midpoints are exact in
+   long double, so comparing against them decides the rounding exactly.  */
+static uint16_t ref_from_long_double(long double x)
+{
+  uint16_t u;
+  uint32_t lo = 1, hi = 0x7FFF;
+  long double a, v;
+  int neg;
+
+  if (isnan(x) || isinf(x))
+    return POSIT16_NAR_BITS;
+  if (x == 0)
+    return POSIT16_ZERO_BITS;
+  neg = x < 0;
+  a = neg ? -x : x;
+  if (a >= pos_val[0x7FFF])
+    u = POSIT16_MAXPOS_BITS;
+  else if (a <= pos_val[1])
+    u = POSIT16_MINPOS_BITS;
+  else {
+    while (hi - lo > 1) {
+      uint32_t mid = (lo + hi) / 2;
+      if ((long double)pos_val[mid] <= a)
+        lo = mid;
+      else
+        hi = mid;
+    }
+    u = (uint16_t)lo;
+    v = (long double)ref_value(((uint32_t)u << 1) | 1, 17);
+    if ((long double)pos_val[u] != a && (a > v || (a == v && (u & 1))))
+      u++;
+  }
+  return neg ? (uint16_t)(0u - u) : u;
+}
+
+static void check_from_ld(long double x)
+{
+  uint16_t got = p16_from_long_double(x).v, want = ref_from_long_double(x);
+  checks++;
+  if (got != want) {
+    failures++;
+    if (failures < 30)
+      printf("  FAIL p16_from_long_double(%.25Lg) = 0x%04X, expected 0x%04X\n",
+             x, got, want);
+  }
+}
+
+/* At, and one long double ulp either side of, every posit and midpoint.  */
+static void check_from_ld_boundaries(void)
+{
+  for (uint32_t u = 1; u < 0x8000; u++) {
+    long double pts[2];
+    pts[0] = pos_val[u];
+    pts[1] = u < 0x7FFF ? (long double)ref_value((u << 1) | 1, 17) : 0;
+    for (int k = 0; k < 2; k++) {
+      long double x = pts[k];
+      if (x == 0)
+        continue;
+      for (int sgn = 0; sgn < 2; sgn++) {
+        long double y = sgn ? -x : x;
+        check_from_ld(y);
+        check_from_ld(nextafterl(y, HUGE_VALL));
+        check_from_ld(nextafterl(y, -HUGE_VALL));
+      }
+    }
+  }
+}
+
+static void test_long_double(long n)
+{
+  uint64_t st = UINT64_C(0x10D0B1E);
+
+  section("Section 6.5 posit to long double, all posits");
+  for (uint32_t i = 0; i < 0x10000; i++) {
+    long double got = p16_to_long_double(PB(i));
+    double want = ref_value(i, 16);
+    checks++;
+    if (i == POSIT16_NAR_BITS ? !(isnan(got) && !signbit(got))
+                              : got != (long double)want
+                                    || (i == 0 && signbit(got))) {
+      failures++;
+      printf("  FAIL p16_to_long_double(0x%04X) = %.25Lg\n", i, got);
+    }
+  }
+
+  section("Section 6.5 long double to posit");
+  checks++;
+  failures += LDBL_MANT_DIG < DBL_MANT_DIG; /* C guarantees this */
+  check_from_ld_boundaries();
+  check_from_ld(0.0L);
+  check_from_ld(-0.0L);
+  check_from_ld(HUGE_VALL);
+  check_from_ld(-HUGE_VALL);
+  check_from_ld(NAN);
+  check_from_ld(LDBL_MAX);
+  check_from_ld(-LDBL_MAX);
+  check_from_ld(LDBL_MIN);
+  check_from_ld(nextafterl(0.0L, 1.0L)); /* smallest subnormal */
+  check_from_ld(-nextafterl(0.0L, 1.0L));
+  if (LDBL_MAX_EXP > 2000) { /* beyond the range of double */
+    check_from_ld(ldexpl(1.0L, 2000));
+    check_from_ld(ldexpl(1.0L, -2000));
+  }
+  expect_bits("p16_from_long_double(-0.0L)",
+              p16_from_long_double(-0.0L).v, POSIT16_ZERO_BITS);
+  expect_bits("p16_from_long_double(NaN)", p16_from_long_double(NAN).v,
+              POSIT16_NAR_BITS);
+  expect_bits("p16_from_long_double(LDBL_MAX)",
+              p16_from_long_double(LDBL_MAX).v, POSIT16_MAXPOS_BITS);
+  /* Random significands of LDBL_MANT_DIG bits, scales around the posit
+     range.  */
+  for (long i = 0; i < n; i++) {
+    uint64_t r = sm_next(&st), r2 = sm_next(&st);
+    long double m = ldexpl((long double)(r >> 1), -63); /* [0, 1) */
+    if (LDBL_MANT_DIG > 64)
+      m += ldexpl((long double)(r2 >> 16), -63 - 48);
+    m = ldexpl(m, (int)(r2 % 140) - 70);
+    check_from_ld((r2 >> 8) & 1 ? -m : m);
+  }
+
+  section("Section 6.5 long double to posit in other rounding modes");
+  {
+    static const int modes[] = {
+#ifdef FE_UPWARD
+      FE_UPWARD,
+#endif
+#ifdef FE_DOWNWARD
+      FE_DOWNWARD,
+#endif
+#ifdef FE_TOWARDZERO
+      FE_TOWARDZERO,
+#endif
+      FE_TONEAREST
+    };
+    int saved = fegetround();
+    for (size_t m = 0; m + 1 < sizeof modes / sizeof modes[0]; m++) {
+      long f0 = failures;
+      if (fesetround(modes[m]) != 0)
+        continue;
+      for (uint32_t u = 1; u < 0x7FFF; u++) {
+        long double v = (long double)ref_value((u << 1) | 1, 17);
+        uint16_t lo = (uint16_t)u, hi = (uint16_t)(u + 1);
+        checks += 3;
+        failures += p16_from_long_double(v).v != ((lo & 1) ? hi : lo);
+        failures += p16_from_long_double(nextafterl(v, HUGE_VALL)).v != hi;
+        failures += p16_from_long_double(nextafterl(v, 0)).v != lo;
+      }
+      fesetround(saved);
+      if (failures != f0)
+        printf("  FAIL p16_from_long_double differs in rounding mode %d\n",
+               modes[m]);
+    }
+    fesetround(saved);
+  }
+}
+
 int main(int argc, char **argv)
 {
   long nrandom = 1000000;
@@ -2412,6 +2570,7 @@ int main(int argc, char **argv)
   test_from_ieee_known();
   test_from_ieee_boundaries();
   test_from_ieee_random(nrandom);
+  test_long_double(nrandom);
   test_quire_known();
   test_quire_all_posits();
   test_quire_pairs(nrandom);

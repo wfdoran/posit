@@ -245,5 +245,24 @@ posit16_t p16_from_float(float x);
 
 posit16_t p16_from_double(double x);
 
+/* Conversions between posit16 and long double (Section 6.5).
+
+   long double may be any of the formats C compilers use: the x87 80-bit
+   extended format (x86 and x86-64), IEEE binary128 (AArch64 Linux), the
+   IBM double-double (PowerPC) or the same format as double (MSVC, 32-bit
+   ARM).  These functions only rely on C's frexpl and ldexpl, so they
+   work with all of them, and they do not depend on the rounding mode.
+
+   p16_to_long_double: exact, since long double is at least as precise as
+   double.  Zero gives +0.0L.  NaR gives a positive quiet NaN.
+
+   p16_from_long_double: rounded per Section 4.1 directly from the full
+   long double significand (not through double, which would round twice).
+   Zeros, infinities, NaNs and out-of-range values are treated as for
+   p16_from_double.  */
+long double p16_to_long_double(posit16_t a);
+
+posit16_t p16_from_long_double(long double x);
+
 
 #endif
