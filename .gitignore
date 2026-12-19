@@ -3,3 +3,6 @@
 *~
 test/test_posit
 demos/demo1
+test/test_posit32
+tools/__pycache__/
+tools/scan_hard32

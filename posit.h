@@ -264,5 +264,181 @@ long double p16_to_long_double(posit16_t a);
 
 posit16_t p16_from_long_double(long double x);
 
+/* ====================================================================== */
+/* posit32: n = 32, es = 2.  minPos = 2^-120, maxPos = 2^120.
+
+   Every p16_ function has a p32_ counterpart with the same semantics.
+   Differences are noted where they occur.  */
+
+typedef struct {
+  uint32_t v;
+} posit32_t;
+
+/* The quire32 format (Section 3.4): a 512-bit 2's complement integer
+   times 2^-240.  Limbs are least significant first: v[0] holds bits 0-63,
+   and the sign bit is bit 63 of v[7].  1.0 is bit 240 (bit 48 of v[3]).
+   NaR is the sign bit alone.  */
+typedef struct {
+  uint64_t v[8];
+} quire32_t;
+
+#define POSIT32_NAR_BITS    (UINT32_C(0x80000000))
+#define POSIT32_ZERO_BITS   (UINT32_C(0x00000000))
+#define POSIT32_ONE_BITS    (UINT32_C(0x40000000))
+#define POSIT32_MAXPOS_BITS (UINT32_C(0x7FFFFFFF))
+#define POSIT32_MINPOS_BITS (UINT32_C(0x00000001))
+
+#define POSIT32_NAR    ((posit32_t) {.v = POSIT32_NAR_BITS})
+#define POSIT32_ZERO   ((posit32_t) {.v = POSIT32_ZERO_BITS})
+#define POSIT32_ONE    ((posit32_t) {.v = POSIT32_ONE_BITS})
+#define POSIT32_MAXPOS ((posit32_t) {.v = POSIT32_MAXPOS_BITS})
+#define POSIT32_MINPOS ((posit32_t) {.v = POSIT32_MINPOS_BITS})
+
+#define QUIRE32_ZERO_INIT {.v = {0, 0, 0, 0, 0, 0, 0, 0}}
+#define QUIRE32_NAR_INIT                                                     \
+  {.v = {0, 0, 0, 0, 0, 0, 0, UINT64_C(0x8000000000000000)}}
+
+#define QUIRE32_ZERO ((quire32_t) QUIRE32_ZERO_INIT)
+#define QUIRE32_NAR  ((quire32_t) QUIRE32_NAR_INIT)
+
+/* 5.2 Basic functions of one posit value argument. */
+posit32_t p32_neg(posit32_t x);
+posit32_t p32_abs(posit32_t x);
+posit32_t p32_sign(posit32_t x);
+posit32_t p32_nearest(posit32_t x);
+posit32_t p32_ceil(posit32_t x);
+posit32_t p32_floor(posit32_t x);
+posit32_t p32_next(posit32_t x);
+posit32_t p32_prior(posit32_t x);
+
+/* 5.3 Comparison functions of two posit value arguments. */
+bool p32_cmpeq(posit32_t a, posit32_t b);
+bool p32_cmpneq(posit32_t a, posit32_t b);
+bool p32_cmpgt(posit32_t a, posit32_t b);
+bool p32_cmpge(posit32_t a, posit32_t b);
+bool p32_cmplt(posit32_t a, posit32_t b);
+bool p32_cmple(posit32_t a, posit32_t b);
+
+/* 5.4 Arithmetic functions of two posit value arguments. */
+posit32_t p32_add(posit32_t a, posit32_t b);
+posit32_t p32_sub(posit32_t a, posit32_t b);
+posit32_t p32_mul(posit32_t a, posit32_t b);
+posit32_t p32_div(posit32_t a, posit32_t b);
+
+/* 5.5 Elementary functions of one posit value argument. */
+posit32_t p32_sqrt(posit32_t x);
+posit32_t p32_rsqrt(posit32_t x);
+posit32_t p32_exp(posit32_t x);
+posit32_t p32_expm1(posit32_t x);
+posit32_t p32_exp2(posit32_t x);
+posit32_t p32_exp2m1(posit32_t x);
+posit32_t p32_exp10(posit32_t x);
+posit32_t p32_exp10m1(posit32_t x);
+posit32_t p32_log(posit32_t x);
+posit32_t p32_logp1(posit32_t x);
+posit32_t p32_log2(posit32_t x);
+posit32_t p32_log2p1(posit32_t x);
+posit32_t p32_log10(posit32_t x);
+posit32_t p32_log10p1(posit32_t x);
+posit32_t p32_sin(posit32_t x);
+posit32_t p32_sinpi(posit32_t x);
+posit32_t p32_cos(posit32_t x);
+posit32_t p32_cospi(posit32_t x);
+posit32_t p32_tan(posit32_t x);
+posit32_t p32_tanpi(posit32_t x);
+posit32_t p32_asin(posit32_t x);
+posit32_t p32_asinpi(posit32_t x);
+posit32_t p32_acos(posit32_t x);
+posit32_t p32_acospi(posit32_t x);
+posit32_t p32_atan(posit32_t x);
+posit32_t p32_atanpi(posit32_t x);
+posit32_t p32_sinh(posit32_t x);
+posit32_t p32_cosh(posit32_t x);
+posit32_t p32_tanh(posit32_t x);
+posit32_t p32_asinh(posit32_t x);
+posit32_t p32_acosh(posit32_t x);
+posit32_t p32_atanh(posit32_t x);
+
+/* 5.6 Elementary functions of two posit value arguments.  Same argument
+   order as the p16_ versions: p32_atan2(x, y) is C's atan2(y, x).  */
+posit32_t p32_hypot(posit32_t a, posit32_t b);
+posit32_t p32_pow(posit32_t a, posit32_t b);
+posit32_t p32_atan2(posit32_t a, posit32_t b);
+posit32_t p32_atan2pi(posit32_t a, posit32_t b);
+
+/* 5.7 Functions of three posit value arguments */
+posit32_t p32_fmm(posit32_t a, posit32_t b, posit32_t c);
+
+/* 5.8 Functions of one posit value argument and one integer argument */
+posit32_t p32_compoundn(posit32_t x, long long n);
+posit32_t p32_rootn(posit32_t x, long long n);
+
+/* 5.11 Functions involving quire value arguments */
+quire32_t p32_ptoq(posit32_t a);
+quire32_t p32_qneg(quire32_t q);
+quire32_t p32_qabs(quire32_t q);
+quire32_t p32_qadd(quire32_t q, posit32_t a);
+quire32_t p32_qsub(quire32_t q, posit32_t a);
+quire32_t p32_qaddq(quire32_t q, quire32_t t);
+quire32_t p32_qsubq(quire32_t q, quire32_t t);
+quire32_t p32_qmuladd(quire32_t q, posit32_t a, posit32_t b);
+quire32_t p32_qmulsub(quire32_t q, posit32_t a, posit32_t b);
+posit32_t p32_qtop(quire32_t q);
+
+/* 6.1 Conversions between precisions.  p16_to_p32 is exact (it appends
+   16 zero bits); p32_to_p16 rounds per Section 4.1.  */
+posit32_t p16_to_p32(posit16_t a);
+posit16_t p32_to_p16(posit32_t a);
+
+/* 6.3 Conversion to/from string.  Same conventions and syntax as
+   p16_to_str and p16_from_str.  No posit32 needs more than 10 significant
+   digits, and a buffer of POSIT32_STR_MAX bytes always holds the full
+   string (at most 16 characters plus the NUL: a sign, 10 digits, a point
+   and a four-character exponent).  */
+#define POSIT32_STR_MAX 17
+
+int p32_to_str(char *s, size_t size, posit32_t a);
+posit32_t p32_from_str(const char *s, bool *valid);
+
+/* 6.4 Conversion to/from integer formats.  Same rules as the p16_
+   versions.  */
+int8_t p32_to_i8(posit32_t a);
+int16_t p32_to_i16(posit32_t a);
+int32_t p32_to_i32(posit32_t a);
+int64_t p32_to_i64(posit32_t a);
+uint8_t p32_to_u8(posit32_t a);
+uint16_t p32_to_u16(posit32_t a);
+uint32_t p32_to_u32(posit32_t a);
+uint64_t p32_to_u64(posit32_t a);
+
+posit32_t p32_from_i8(int8_t x);
+posit32_t p32_from_i16(int16_t x);
+posit32_t p32_from_i32(int32_t x);
+posit32_t p32_from_i64(int64_t x);
+posit32_t p32_from_u8(uint8_t x);
+posit32_t p32_from_u16(uint16_t x);
+posit32_t p32_from_u32(uint32_t x);
+posit32_t p32_from_u64(uint64_t x);
+
+/* 6.5 Conversions between posit32 and IEEE 754 float/double/long double.
+
+   p32_to_double and p32_to_long_double are exact: a posit32 has at most
+   28 significant bits and a scale within +-120.
+
+   p32_to_float is NOT always exact: 28 bits do not fit in a float's 24.
+   It rounds per the floating-point rounding mode in use, as Section 6.5
+   requires, and may raise the inexact exception.  Every posit32 is within
+   the normal float range, so it never overflows or underflows.  Zero gives
+   +0.0f and NaR the quiet NaN 0x7FC00000.
+
+   p32_from_float, p32_from_double and p32_from_long_double round per
+   Section 4.1, with the same treatment of zeros, infinities, NaNs and
+   out-of-range values as the p16_ versions.  */
+float p32_to_float(posit32_t a);
+double p32_to_double(posit32_t a);
+long double p32_to_long_double(posit32_t a);
+posit32_t p32_from_float(float x);
+posit32_t p32_from_double(double x);
+posit32_t p32_from_long_double(long double x);
 
 #endif

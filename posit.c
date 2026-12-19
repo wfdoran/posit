@@ -1,6 +1,8 @@
 /* A C11 implementation of posit arithmetic (2022 standard).
 
    posit16: n = 16, es = 2.  minPos = 2^-56, maxPos = 2^56.
+   posit32: n = 32, es = 2.  minPos = 2^-120, maxPos = 2^120 (from the
+   "posit32" banner below on).
 
    Every operation follows the same plan:
      1. Handle the exception values (0 and NaR).
@@ -1675,25 +1677,42 @@ static int is_digit(char c)
 #define DEC_DIGITS 100 /* significant digits kept exactly */
 #define EXP_CLAMP 1000000L
 
-posit16_t p16_from_str(const char *s, bool *valid)
-{
-  posit16_t r = { .v = POSIT16_NAR_BITS };
+/* A parsed decimal: (-1)^neg * n * 10^q, n with ndig digits (ndig == 0
+   for zero).  lead holds the first nlead <= 19 digits, for a starting
+   guess.  */
+typedef struct {
+  int neg;
   big n;
-  int neg = 0, sticky = 0, ndig = 0, nlead = 0, any = 0;
-  long q = 0, ex = 0;
-  uint64_t lead = 0; /* the first 19 significant digits, for the guess */
-  bool ok = false;
+  int ndig;
+  long q;
+  uint64_t lead;
+  int nlead;
+} decimal;
 
-  big_set(&n, 0);
+/* Parses the syntax documented in posit.h.  Returns 0 for invalid input,
+   1 for "NaR" and 2 for a number.  Digits beyond the first DEC_DIGITS
+   significant ones only count through whether any is nonzero: a digit 1
+   is appended in their place.  */
+static int parse_decimal(const char *s, decimal *d)
+{
+  int sticky = 0, any = 0, kind = 2;
+  long ex = 0;
+
+  d->neg = 0;
+  d->ndig = 0;
+  d->q = 0;
+  d->lead = 0;
+  d->nlead = 0;
+  big_set(&d->n, 0);
   while (is_space(*s))
     s++;
   if (s[0] == 'N' && s[1] == 'a' && s[2] == 'R') {
     s += 3;
-    ok = true; /* r is NaR */
+    kind = 1;
     goto tail;
   }
   if (*s == '+' || *s == '-')
-    neg = *s++ == '-';
+    d->neg = *s++ == '-';
   for (int point = 0;; s++) {
     if (*s == '.' && !point) {
       point = 1;
@@ -1702,29 +1721,29 @@ posit16_t p16_from_str(const char *s, bool *valid)
     if (!is_digit(*s))
       break;
     any = 1;
-    if (ndig == 0 && *s == '0') { /* leading zero */
-      q -= point;
+    if (d->ndig == 0 && *s == '0') { /* leading zero */
+      d->q -= point;
       continue;
     }
-    if (ndig < DEC_DIGITS) {
-      big_mul_add(&n, 10, (uint32_t)(*s - '0'));
-      if (nlead < 19) {
-        lead = 10 * lead + (uint64_t)(*s - '0');
-        nlead++;
+    if (d->ndig < DEC_DIGITS) {
+      big_mul_add(&d->n, 10, (uint32_t)(*s - '0'));
+      if (d->nlead < 19) {
+        d->lead = 10 * d->lead + (uint64_t)(*s - '0');
+        d->nlead++;
       }
-      ndig++;
-      q -= point;
+      d->ndig++;
+      d->q -= point;
     } else {
       sticky |= *s != '0';
-      q += !point;
+      d->q += !point;
     }
-    if (q < -EXP_CLAMP)
-      q = -EXP_CLAMP; /* only reached by absurdly long inputs */
-    if (q > EXP_CLAMP)
-      q = EXP_CLAMP;
+    if (d->q < -EXP_CLAMP)
+      d->q = -EXP_CLAMP; /* only reached by absurdly long inputs */
+    if (d->q > EXP_CLAMP)
+      d->q = EXP_CLAMP;
   }
   if (!any)
-    goto done; /* no digits: invalid */
+    return 0; /* no digits */
   if (*s == 'e' || *s == 'E') {
     int eneg = 0, edig = 0;
     s++;
@@ -1734,42 +1753,50 @@ posit16_t p16_from_str(const char *s, bool *valid)
       if (ex < EXP_CLAMP)
         ex = 10 * ex + (*s - '0');
     if (!edig)
-      goto done;
-    q += eneg ? -ex : ex;
+      return 0;
+    d->q += eneg ? -ex : ex;
   }
-  ok = true;
-  if (ndig == 0) {
-    r.v = POSIT16_ZERO_BITS;
-  } else {
-    long mag; /* the value is in [10^mag, 10^(mag+1)) */
-    if (sticky) { /* a digit 1 below the kept digits stands for the rest */
-      big_mul_add(&n, 10, 1);
-      ndig++;
-      q--;
-    }
-    mag = q + ndig - 1;
-    if (mag >= 18) /* above 10^18 > maxPos */
-      r.v = POSIT16_MAXPOS_BITS;
-    else if (mag <= -19) /* below 10^-18 < minPos */
-      r.v = POSIT16_MINPOS_BITS;
-    else
-      r.v = round_decimal16(&n, (int)q,
-                            (double)lead * pow(10.0, (double)(mag - nlead + 1)));
-    if (neg)
-      r.v = negate_bits16(r.v);
+  if (d->ndig > 0 && sticky) { /* a digit 1 stands for the rest */
+    big_mul_add(&d->n, 10, 1);
+    d->ndig++;
+    d->q--;
   }
 tail:
   while (is_space(*s))
     s++;
-  if (*s != '\0') {
-    ok = false;
-    r.v = POSIT16_NAR_BITS;
+  return *s == '\0' ? kind : 0;
+}
+
+/* The starting guess for round_decimal16 and round_decimal32.  */
+static double decimal_guess(const decimal *d)
+{
+  long mag = d->q + d->ndig - 1;
+  return (double)d->lead * pow(10.0, (double)(mag - d->nlead + 1));
+}
+
+posit16_t p16_from_str(const char *s, bool *valid)
+{
+  posit16_t r = { .v = POSIT16_NAR_BITS };
+  decimal d;
+  int kind = parse_decimal(s, &d);
+
+  if (kind == 2) {
+    if (d.ndig == 0) {
+      r.v = POSIT16_ZERO_BITS;
+    } else {
+      long mag = d.q + d.ndig - 1; /* the value is in [10^mag, 10^(mag+1)) */
+      if (mag >= 18) /* above 10^18 > maxPos */
+        r.v = POSIT16_MAXPOS_BITS;
+      else if (mag <= -19) /* below 10^-18 < minPos */
+        r.v = POSIT16_MINPOS_BITS;
+      else
+        r.v = round_decimal16(&d.n, (int)d.q, decimal_guess(&d));
+      if (d.neg)
+        r.v = negate_bits16(r.v);
+    }
   }
-done:
-  if (!ok)
-    r.v = POSIT16_NAR_BITS;
   if (valid)
-    *valid = ok;
+    *valid = kind != 0;
   return r;
 }
 
@@ -1833,10 +1860,67 @@ static void shortest16(uint16_t p, uint64_t m, int e, double x, uint64_t *d,
   }
 }
 
+/* Formats (-1)^neg * d * 10^q (d > 0) into buf: fixed notation from
+   1e-4 to below 1e6, %g-style exponent notation otherwise.  Returns the
+   length.  */
+static int format_decimal(char *buf, int neg, uint64_t d, int q)
+{
+  char digits[24];
+  int len = 0, nd, k;
+
+  while (d % 10 == 0) {
+    d /= 10;
+    q++;
+  }
+  nd = sprintf(digits, "%llu", (unsigned long long)d);
+  k = q + nd - 1; /* value = d.ddd * 10^k */
+  if (neg)
+    buf[len++] = '-';
+  if (k >= -4 && k <= 5) { /* fixed notation, like %g */
+    if (k >= 0) {
+      for (int i = 0; i <= k; i++)
+        buf[len++] = i < nd ? digits[i] : '0';
+      if (nd > k + 1) {
+        buf[len++] = '.';
+        for (int i = k + 1; i < nd; i++)
+          buf[len++] = digits[i];
+      }
+    } else {
+      buf[len++] = '0';
+      buf[len++] = '.';
+      for (int i = 0; i < -k - 1; i++)
+        buf[len++] = '0';
+      for (int i = 0; i < nd; i++)
+        buf[len++] = digits[i];
+    }
+  } else { /* d.ddde+kk */
+    buf[len++] = digits[0];
+    if (nd > 1) {
+      buf[len++] = '.';
+      for (int i = 1; i < nd; i++)
+        buf[len++] = digits[i];
+    }
+    len += sprintf(buf + len, "e%c%02d", k < 0 ? '-' : '+', k < 0 ? -k : k);
+  }
+  buf[len] = '\0';
+  return len;
+}
+
+/* snprintf-style output of the len-byte string buf.  */
+static int copy_out(char *s, size_t size, const char *buf, int len)
+{
+  if (size > 0) {
+    size_t n = (size_t)len < size - 1 ? (size_t)len : size - 1;
+    memcpy(s, buf, n);
+    s[n] = '\0';
+  }
+  return len;
+}
+
 int p16_to_str(char *s, size_t size, posit16_t a)
 {
-  char buf[40], digits[24];
-  int len = 0, nd, k;
+  char buf[40];
+  int len;
 
   if (a.v == POSIT16_NAR_BITS) {
     len = sprintf(buf, "NaR");
@@ -1851,48 +1935,9 @@ int p16_to_str(char *s, size_t size, posit16_t a)
     /* 12 significant bits: value = (sig >> 20) * 2^(scale - 11).  */
     shortest16(p, u.sig >> 20, u.scale - 11, p16_to_double((posit16_t){ p }),
                &d, &q);
-    while (d % 10 == 0) {
-      d /= 10;
-      q++;
-    }
-    nd = sprintf(digits, "%llu", (unsigned long long)d);
-    k = q + nd - 1; /* value = d.ddd * 10^k */
-    if (a.v & 0x8000)
-      buf[len++] = '-';
-    if (k >= -4 && k <= 5) { /* fixed notation, like %g */
-      if (k >= 0) {
-        for (int i = 0; i <= k; i++)
-          buf[len++] = i < nd ? digits[i] : '0';
-        if (nd > k + 1) {
-          buf[len++] = '.';
-          for (int i = k + 1; i < nd; i++)
-            buf[len++] = digits[i];
-        }
-      } else {
-        buf[len++] = '0';
-        buf[len++] = '.';
-        for (int i = 0; i < -k - 1; i++)
-          buf[len++] = '0';
-        for (int i = 0; i < nd; i++)
-          buf[len++] = digits[i];
-      }
-    } else { /* d.ddde+kk */
-      buf[len++] = digits[0];
-      if (nd > 1) {
-        buf[len++] = '.';
-        for (int i = 1; i < nd; i++)
-          buf[len++] = digits[i];
-      }
-      len += sprintf(buf + len, "e%c%02d", k < 0 ? '-' : '+', k < 0 ? -k : k);
-    }
-    buf[len] = '\0';
+    len = format_decimal(buf, (a.v & 0x8000) != 0, d, q);
   }
-  if (size > 0) {
-    size_t n = (size_t)len < size - 1 ? (size_t)len : size - 1;
-    memcpy(s, buf, n);
-    s[n] = '\0';
-  }
-  return len;
+  return copy_out(s, size, buf, len);
 }
 
 /* ---------- 6.4 Conversions to and from integer formats ---------- */
@@ -2150,4 +2195,2243 @@ posit16_t p16_from_long_double(long double x)
   hi = (uint64_t)t;
   c.v = encode16(sign, e - 1, hi, t - (long double)hi != 0.0L);
   return c;
+}
+
+/* ======================================================================
+
+   posit32: n = 32, es = 2.  minPos = 2^-120, maxPos = 2^120.
+
+   The posit32 code follows the posit16 code above, function by function.
+   Decoding gives the same unpacked form (the significand still fits in 32
+   bits: a hidden bit and at most 27 fraction bits), and encode32 rounds a
+   63-bit significand exactly as encode16 does.  The differences are in
+   the functions whose posit16 versions relied on exhaustive search or on
+   double precision being far wider than the format; see the comments at
+   each.
+
+   ====================================================================== */
+
+typedef struct {
+  int sign;
+  int scale;
+  uint32_t sig; /* hidden bit at bit 31, so 2^31 <= sig < 2^32 */
+} unpacked32;
+
+#define SCALE32_MAX 120 /* maxPos = 2^120 */
+#define SCALE32_MIN (-120) /* minPos = 2^-120 */
+
+static uint32_t negate_bits32(uint32_t p)
+{
+  return (uint32_t)(UINT32_C(0) - p);
+}
+
+static posit32_t mk32(uint32_t v)
+{
+  posit32_t c;
+  c.v = v;
+  return c;
+}
+
+/* p must not be zero or NaR.  */
+static unpacked32 decode32(uint32_t p)
+{
+  unpacked32 u;
+  uint64_t x, y;
+  int k, r, e;
+
+  u.sign = (int)(p >> 31);
+  if (u.sign)
+    p = negate_bits32(p);
+
+  /* The 31 bits after the sign go to bits 63..33 of x.  */
+  x = (uint64_t)p << 33;
+  if (x >> 63) {
+    k = clz64(~x); /* run of 1s; at most 31 since bits 32..0 of ~x are 1 */
+    r = k - 1;
+  } else {
+    k = clz64(x); /* run of 0s; x != 0 because p != 0 */
+    r = -k;
+  }
+  y = x << (k + 1); /* k + 1 <= 32 */
+  e = (int)(y >> 62);
+  u.scale = 4 * r + e;
+  u.sig = UINT32_C(0x80000000) | (uint32_t)((y << 2) >> 33);
+  return u;
+}
+
+/* Round and encode the positive value 2^scale * sig / 2^62, where
+   2^62 <= sig < 2^63, as encode16 does.  */
+static uint32_t encode32(int sign, int scale, uint64_t sig, int sticky)
+{
+  uint32_t p;
+
+  if (scale >= SCALE32_MAX) {
+    p = POSIT32_MAXPOS_BITS;
+  } else if (scale < SCALE32_MIN) {
+    p = POSIT32_MINPOS_BITS;
+  } else {
+    int r = scale >= 0 ? scale / 4 : -((3 - scale) / 4);
+    int e = scale - 4 * r;
+    int len; /* regime length including terminator, <= 31 here */
+    uint64_t regime, frac, str;
+    int guard;
+
+    if (r >= 0) {
+      len = r + 2;
+      regime = ((UINT64_C(1) << (r + 1)) - 1) << 1;
+    } else {
+      len = 1 - r;
+      regime = 1;
+    }
+    frac = sig & ((UINT64_C(1) << 62) - 1);
+    str = regime << (64 - len);
+    str |= (uint64_t)e << (62 - len);
+    str |= frac >> len;
+    sticky |= (frac & ((UINT64_C(1) << len) - 1)) != 0;
+
+    /* Keep 31 bits, round to nearest with ties to an even encoding.  */
+    p = (uint32_t)(str >> 33);
+    guard = (int)((str >> 32) & 1);
+    sticky |= (str & UINT64_C(0xFFFFFFFF)) != 0;
+    if (guard && (sticky || (p & 1)))
+      p++;
+  }
+  return sign ? negate_bits32(p) : p;
+}
+
+/* mag * 2^shift rounded per Section 4.1 (mag > 0).  */
+static uint32_t encode_u64_32(int sign, uint64_t mag, int shift)
+{
+  int lz = clz64(mag);
+
+  mag <<= lz; /* leading 1 at bit 63 */
+  return encode32(sign, 63 - lz + shift, mag >> 1, (int)(mag & 1));
+}
+
+/* ---------- posit32: 5.2 Basic functions ---------- */
+
+posit32_t p32_neg(posit32_t x)
+{
+  return mk32(negate_bits32(x.v));
+}
+
+posit32_t p32_abs(posit32_t x)
+{
+  return mk32((x.v >> 31) ? negate_bits32(x.v) : x.v);
+}
+
+posit32_t p32_sign(posit32_t x)
+{
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  return mk32((x.v >> 31) ? negate_bits32(POSIT32_ONE_BITS)
+                          : POSIT32_ONE_BITS);
+}
+
+/* Every posit32 with |x| >= 2^22 is an integer, and every integer up to
+   pIntMax = 2^23 is a posit32, so the result is always exact.  */
+static uint32_t round_int32(uint32_t x, enum round_int_mode mode)
+{
+  unpacked32 u;
+  uint32_t n;
+  int up, top;
+
+  if (x == POSIT32_NAR_BITS || x == POSIT32_ZERO_BITS)
+    return x;
+
+  u = decode32(x);
+  if (u.scale >= 27)
+    return x; /* at most 27 fraction bits: already an integer */
+
+  if (u.scale < 0) {
+    int above_half = u.scale == -1 && u.sig != UINT32_C(0x80000000);
+    n = 0;
+    if (mode == RI_NEAREST)
+      up = above_half;
+    else
+      up = (mode == RI_CEIL) != u.sign;
+  } else {
+    int shift = 31 - u.scale; /* 5..31 */
+    uint32_t rem = u.sig & ((UINT32_C(1) << shift) - 1);
+    uint32_t half = UINT32_C(1) << (shift - 1);
+
+    n = u.sig >> shift;
+    if (rem == 0)
+      return x;
+    if (mode == RI_NEAREST)
+      up = rem > half || (rem == half && (n & 1));
+    else
+      up = (mode == RI_CEIL) != u.sign;
+  }
+
+  n += (uint32_t)up;
+  if (n == 0)
+    return POSIT32_ZERO_BITS;
+  top = 31 - clz32(n);
+  return encode32(u.sign, top, (uint64_t)n << (62 - top), 0);
+}
+
+posit32_t p32_nearest(posit32_t x)
+{
+  return mk32(round_int32(x.v, RI_NEAREST));
+}
+
+posit32_t p32_ceil(posit32_t x)
+{
+  return mk32(round_int32(x.v, RI_CEIL));
+}
+
+posit32_t p32_floor(posit32_t x)
+{
+  return mk32(round_int32(x.v, RI_FLOOR));
+}
+
+posit32_t p32_next(posit32_t x)
+{
+  return mk32((uint32_t)(x.v + 1u));
+}
+
+posit32_t p32_prior(posit32_t x)
+{
+  return mk32((uint32_t)(x.v - 1u));
+}
+
+/* ---------- posit32: 5.3 Comparison functions ---------- */
+
+static uint32_t order_key32(posit32_t x)
+{
+  return x.v ^ UINT32_C(0x80000000);
+}
+
+bool p32_cmpeq(posit32_t a, posit32_t b)
+{
+  return a.v == b.v;
+}
+
+bool p32_cmpneq(posit32_t a, posit32_t b)
+{
+  return a.v != b.v;
+}
+
+bool p32_cmpgt(posit32_t a, posit32_t b)
+{
+  return order_key32(a) > order_key32(b);
+}
+
+bool p32_cmpge(posit32_t a, posit32_t b)
+{
+  return order_key32(a) >= order_key32(b);
+}
+
+bool p32_cmplt(posit32_t a, posit32_t b)
+{
+  return order_key32(a) < order_key32(b);
+}
+
+bool p32_cmple(posit32_t a, posit32_t b)
+{
+  return order_key32(a) <= order_key32(b);
+}
+
+/* ---------- posit32: 5.4 Arithmetic functions ---------- */
+
+static uint32_t add_bits32(uint32_t a, uint32_t b)
+{
+  unpacked32 ua, ub, big, small;
+  uint64_t mb, ms, sig;
+  int d, scale, sticky = 0;
+
+  if (a == POSIT32_NAR_BITS || b == POSIT32_NAR_BITS)
+    return POSIT32_NAR_BITS;
+  if (a == POSIT32_ZERO_BITS)
+    return b;
+  if (b == POSIT32_ZERO_BITS)
+    return a;
+
+  ua = decode32(a);
+  ub = decode32(b);
+  if (ua.scale > ub.scale || (ua.scale == ub.scale && ua.sig >= ub.sig)) {
+    big = ua;
+    small = ub;
+  } else {
+    big = ub;
+    small = ua;
+  }
+
+  /* Hidden bits at bit 61, so a carry fits in bit 62.  A 28-bit
+     significand shifted to bit 61 leaves 34 zero bits below it, so the
+     guard and sticky bits are exact as for posit16.  */
+  mb = (uint64_t)big.sig << 30;
+  ms = (uint64_t)small.sig << 30;
+  d = big.scale - small.scale; /* 0 <= d <= 240 */
+  if (d >= 62) {
+    ms = 0;
+    sticky = 1;
+  } else if (d > 0) {
+    sticky = (ms & ((UINT64_C(1) << d) - 1)) != 0;
+    ms >>= d;
+  }
+
+  scale = big.scale;
+  if (big.sign == small.sign) {
+    sig = mb + ms;
+    if (sig >> 62)
+      scale++;
+    else
+      sig <<= 1;
+  } else {
+    int top;
+
+    sig = mb - ms;
+    if (sticky)
+      sig -= 1;
+    if (sig == 0)
+      return POSIT32_ZERO_BITS;
+    top = 63 - clz64(sig);
+    scale += top - 61;
+    sig <<= 62 - top;
+  }
+  return encode32(big.sign, scale, sig, sticky);
+}
+
+posit32_t p32_add(posit32_t a, posit32_t b)
+{
+  return mk32(add_bits32(a.v, b.v));
+}
+
+posit32_t p32_sub(posit32_t a, posit32_t b)
+{
+  return mk32(add_bits32(a.v, negate_bits32(b.v)));
+}
+
+posit32_t p32_mul(posit32_t a, posit32_t b)
+{
+  unpacked32 ua, ub;
+  uint64_t prod;
+  int scale, sticky = 0;
+
+  if (a.v == POSIT32_NAR_BITS || b.v == POSIT32_NAR_BITS)
+    return mk32(POSIT32_NAR_BITS);
+  if (a.v == POSIT32_ZERO_BITS || b.v == POSIT32_ZERO_BITS)
+    return mk32(POSIT32_ZERO_BITS);
+
+  ua = decode32(a.v);
+  ub = decode32(b.v);
+  prod = (uint64_t)ua.sig * ub.sig; /* 2^62 <= prod < 2^64, exact */
+  scale = ua.scale + ub.scale;
+  if (prod >> 63) {
+    sticky = (int)(prod & 1);
+    prod >>= 1;
+    scale++;
+  }
+  return mk32(encode32(ua.sign ^ ub.sign, scale, prod, sticky));
+}
+
+posit32_t p32_div(posit32_t a, posit32_t b)
+{
+  unpacked32 ua, ub;
+  uint64_t num, q, sig;
+  int scale;
+
+  if (a.v == POSIT32_NAR_BITS || b.v == POSIT32_NAR_BITS
+      || b.v == POSIT32_ZERO_BITS)
+    return mk32(POSIT32_NAR_BITS);
+  if (a.v == POSIT32_ZERO_BITS)
+    return mk32(POSIT32_ZERO_BITS);
+
+  ua = decode32(a.v);
+  ub = decode32(b.v);
+  num = (uint64_t)ua.sig << 32;
+  q = num / ub.sig; /* 2^31 < q < 2^33: at least 31 significant bits */
+  scale = ua.scale - ub.scale;
+  if (q >> 32) {
+    sig = q << 30;
+  } else {
+    sig = q << 31;
+    scale--;
+  }
+  return mk32(encode32(ua.sign ^ ub.sign, scale, sig, (num % ub.sig) != 0));
+}
+
+/* ---------- posit32: 6.1 Conversions between precisions ---------- */
+
+posit32_t p16_to_p32(posit16_t a)
+{
+  /* Section 6.1: appending zero bits is exact.  */
+  return mk32((uint32_t)a.v << 16);
+}
+
+posit16_t p32_to_p16(posit32_t a)
+{
+  posit16_t c;
+
+  if (a.v == POSIT32_NAR_BITS || a.v == POSIT32_ZERO_BITS) {
+    c.v = (uint16_t)(a.v >> 16);
+  } else {
+    unpacked32 u = decode32(a.v);
+    c.v = encode16(u.sign, u.scale, (uint64_t)u.sig << 31, 0);
+  }
+  return c;
+}
+
+/* ---------- posit32: conversions to and from float and double ---------- */
+
+double p32_to_double(posit32_t a)
+{
+  uint64_t bits;
+  double d;
+
+  if (a.v == POSIT32_NAR_BITS) {
+    bits = DOUBLE_QNAN_BITS;
+  } else if (a.v == POSIT32_ZERO_BITS) {
+    bits = 0;
+  } else {
+    unpacked32 u = decode32(a.v);
+    bits = ((uint64_t)u.sign << 63) | ((uint64_t)(u.scale + 1023) << 52)
+           | ((uint64_t)(u.sig & UINT32_C(0x7FFFFFFF)) << 21);
+  }
+  memcpy(&d, &bits, sizeof d);
+  return d;
+}
+
+/* The double is exact, so the conversion to float rounds once, in the
+   current rounding mode, as Section 6.5 asks.  */
+float p32_to_float(posit32_t a)
+{
+  if (a.v == POSIT32_NAR_BITS) {
+    uint32_t bits = FLOAT_QNAN_BITS;
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+  }
+  return (float)p32_to_double(a);
+}
+
+long double p32_to_long_double(posit32_t a)
+{
+  return (long double)p32_to_double(a); /* exact */
+}
+
+posit32_t p32_from_float(float x)
+{
+  uint32_t bits, mant;
+  int sign, bexp, scale;
+  uint64_t sig;
+
+  memcpy(&bits, &x, sizeof bits);
+  sign = (int)(bits >> 31);
+  bexp = (int)((bits >> 23) & 0xFF);
+  mant = bits & UINT32_C(0x7FFFFF);
+
+  if (bexp == 0xFF)
+    return mk32(POSIT32_NAR_BITS);
+  if (bexp == 0) {
+    int top;
+    if (mant == 0)
+      return mk32(POSIT32_ZERO_BITS);
+    top = 31 - clz32(mant);
+    scale = top - 149;
+    sig = (uint64_t)mant << (62 - top);
+  } else {
+    scale = bexp - 127;
+    sig = (uint64_t)(mant | UINT32_C(0x800000)) << 39;
+  }
+  return mk32(encode32(sign, scale, sig, 0));
+}
+
+posit32_t p32_from_double(double x)
+{
+  uint64_t bits, mant, sig;
+  int sign, bexp, scale;
+
+  memcpy(&bits, &x, sizeof bits);
+  sign = (int)(bits >> 63);
+  bexp = (int)((bits >> 52) & 0x7FF);
+  mant = bits & ((UINT64_C(1) << 52) - 1);
+
+  if (bexp == 0x7FF)
+    return mk32(POSIT32_NAR_BITS);
+  if (bexp == 0) {
+    int top;
+    if (mant == 0)
+      return mk32(POSIT32_ZERO_BITS);
+    top = 63 - clz64(mant);
+    scale = top - 1074;
+    sig = mant << (62 - top);
+  } else {
+    scale = bexp - 1023;
+    sig = (mant | (UINT64_C(1) << 52)) << 10;
+  }
+  return mk32(encode32(sign, scale, sig, 0));
+}
+
+posit32_t p32_from_long_double(long double x)
+{
+  long double m, t;
+  uint64_t hi;
+  int e, sign;
+
+  if (isnan(x) || isinf(x))
+    return mk32(POSIT32_NAR_BITS);
+  if (x == 0.0L)
+    return mk32(POSIT32_ZERO_BITS);
+  sign = x < 0.0L;
+  m = frexpl(sign ? -x : x, &e);
+  t = ldexpl(m, 63);
+  hi = (uint64_t)t;
+  return mk32(encode32(sign, e - 1, hi, t - (long double)hi != 0.0L));
+}
+
+/* ---------- posit32: 6.4 Conversions to and from integer formats ---------- */
+
+/* The posit rounded to the nearest integer, ties to even, as a signed
+   magnitude.  Returns 0 for NaR and for magnitudes of 2^64 or more, which
+   are out of range for every type.  */
+static int round_to_integer32(posit32_t a, int *neg, uint64_t *mag)
+{
+  uint32_t r;
+  unpacked32 u;
+
+  if (a.v == POSIT32_NAR_BITS)
+    return 0;
+  r = round_int32(a.v, RI_NEAREST);
+  *neg = 0;
+  *mag = 0;
+  if (r == POSIT32_ZERO_BITS)
+    return 1;
+  u = decode32(r); /* an integer, so scale >= 0 */
+  if (u.scale >= 64)
+    return 0;
+  *neg = u.sign;
+  *mag = u.scale <= 31 ? u.sig >> (31 - u.scale)
+                       : (uint64_t)u.sig << (u.scale - 31);
+  return 1;
+}
+
+static int64_t to_signed32(posit32_t a, int bits)
+{
+  uint64_t mag, lim = UINT64_C(1) << (bits - 1);
+  int neg;
+
+  if (!round_to_integer32(a, &neg, &mag) || mag > lim - !neg)
+    return -(int64_t)(lim - 1) - 1;
+  if (neg && mag != 0)
+    return -(int64_t)(mag - 1) - 1; /* mag may be 2^63 */
+  return (int64_t)mag;
+}
+
+static uint64_t to_unsigned32(posit32_t a, int bits)
+{
+  uint64_t mag, msb = UINT64_C(1) << (bits - 1);
+  int neg;
+
+  if (!round_to_integer32(a, &neg, &mag) || (neg && mag != 0)
+      || (mag >> (bits - 1)) > 1)
+    return msb;
+  return mag;
+}
+
+int8_t p32_to_i8(posit32_t a) { return (int8_t)to_signed32(a, 8); }
+int16_t p32_to_i16(posit32_t a) { return (int16_t)to_signed32(a, 16); }
+int32_t p32_to_i32(posit32_t a) { return (int32_t)to_signed32(a, 32); }
+int64_t p32_to_i64(posit32_t a) { return to_signed32(a, 64); }
+uint8_t p32_to_u8(posit32_t a) { return (uint8_t)to_unsigned32(a, 8); }
+uint16_t p32_to_u16(posit32_t a) { return (uint16_t)to_unsigned32(a, 16); }
+uint32_t p32_to_u32(posit32_t a) { return (uint32_t)to_unsigned32(a, 32); }
+uint64_t p32_to_u64(posit32_t a) { return to_unsigned32(a, 64); }
+
+static posit32_t from_signed32(int64_t x, int bits)
+{
+  uint64_t lim = UINT64_C(1) << (bits - 1);
+  uint64_t mag = x < 0 ? 0 - (uint64_t)x : (uint64_t)x;
+
+  if (x < 0 && mag == lim)
+    return mk32(POSIT32_NAR_BITS);
+  if (mag == 0)
+    return mk32(POSIT32_ZERO_BITS);
+  return mk32(encode_u64_32(x < 0, mag, 0));
+}
+
+static posit32_t from_unsigned32(uint64_t x, int bits)
+{
+  if (x == UINT64_C(1) << (bits - 1))
+    return mk32(POSIT32_NAR_BITS);
+  if (x == 0)
+    return mk32(POSIT32_ZERO_BITS);
+  return mk32(encode_u64_32(0, x, 0));
+}
+
+posit32_t p32_from_i8(int8_t x) { return from_signed32(x, 8); }
+posit32_t p32_from_i16(int16_t x) { return from_signed32(x, 16); }
+posit32_t p32_from_i32(int32_t x) { return from_signed32(x, 32); }
+posit32_t p32_from_i64(int64_t x) { return from_signed32(x, 64); }
+posit32_t p32_from_u8(uint8_t x) { return from_unsigned32(x, 8); }
+posit32_t p32_from_u16(uint16_t x) { return from_unsigned32(x, 16); }
+posit32_t p32_from_u32(uint32_t x) { return from_unsigned32(x, 32); }
+posit32_t p32_from_u64(uint64_t x) { return from_unsigned32(x, 64); }
+
+/* ---------- posit32: 5.11 Functions involving quire value arguments ----------
+
+   Same design as quire16_t: a 512-bit 2's complement integer times
+   2^-240 (minPos^2).  Every posit32 and every product of two posit32
+   values is an exact multiple of 2^-240 below 2^481, leaving 31 carry
+   guard bits.  NaR is the sign bit alone, so an exact result of -2^271 is
+   NaR too.  */
+
+_Static_assert(sizeof(quire32_t) == 64, "quire32_t must be 8 x 64 bits");
+
+#define Q32_LIMBS 8
+#define Q32_FRAC_BITS 240
+
+static int q32_is_nar(const quire32_t *q)
+{
+  uint64_t rest = 0;
+  for (int i = 0; i < Q32_LIMBS - 1; i++)
+    rest |= q->v[i];
+  return q->v[Q32_LIMBS - 1] == Q16_SIGN && rest == 0;
+}
+
+static quire32_t q32_negate(quire32_t q)
+{
+  quire32_t r;
+  uint64_t carry = 1;
+
+  for (int i = 0; i < Q32_LIMBS; i++) {
+    r.v[i] = ~q.v[i] + carry;
+    carry = carry && r.v[i] == 0;
+  }
+  return r;
+}
+
+static quire32_t q32_add(quire32_t a, quire32_t b)
+{
+  quire32_t r;
+  uint64_t carry = 0;
+
+  for (int i = 0; i < Q32_LIMBS; i++) {
+    uint64_t t = a.v[i] + carry;
+    carry = t < carry;
+    r.v[i] = t + b.v[i];
+    carry += r.v[i] < t;
+  }
+  if ((((a.v[7] ^ r.v[7]) & (b.v[7] ^ r.v[7])) & Q16_SIGN) != 0)
+    return QUIRE32_NAR;
+  return r;
+}
+
+/* m * 2^s as a quire.  If s < 0 the bits shifted out must be zero.  */
+static quire32_t q32_shifted(uint64_t m, int s)
+{
+  quire32_t q = QUIRE32_ZERO_INIT;
+  int w, b;
+
+  if (s < 0) {
+    m >>= -s;
+    s = 0;
+  }
+  w = s / 64;
+  b = s % 64;
+  q.v[w] = m << b;
+  if (b != 0 && w < Q32_LIMBS - 1)
+    q.v[w + 1] = m >> (64 - b);
+  return q;
+}
+
+static quire32_t q32_from_posit(uint32_t p)
+{
+  unpacked32 u;
+  quire32_t q;
+
+  if (p == POSIT32_ZERO_BITS)
+    return QUIRE32_ZERO;
+  u = decode32(p);
+  /* value = sig * 2^(scale - 31): a shift of 89 .. 329.  */
+  q = q32_shifted(u.sig, u.scale - 31 + Q32_FRAC_BITS);
+  return u.sign ? q32_negate(q) : q;
+}
+
+static quire32_t q32_product(uint32_t a, uint32_t b)
+{
+  unpacked32 ua, ub;
+  quire32_t q;
+
+  if (a == POSIT32_ZERO_BITS || b == POSIT32_ZERO_BITS)
+    return QUIRE32_ZERO;
+  ua = decode32(a);
+  ub = decode32(b);
+  /* 28-bit significands (sig >> 4 is exact), so the product has at most
+     56 bits: value = m * 2^(sa + sb - 54), a shift of -54 .. 426.  For
+     negative shifts only zero bits are shifted out, since every posit32
+     is a multiple of minPos.  */
+  q = q32_shifted((uint64_t)(ua.sig >> 4) * (ub.sig >> 4),
+                  ua.scale + ub.scale - 54 + Q32_FRAC_BITS);
+  return ua.sign != ub.sign ? q32_negate(q) : q;
+}
+
+quire32_t p32_ptoq(posit32_t a)
+{
+  return a.v == POSIT32_NAR_BITS ? QUIRE32_NAR : q32_from_posit(a.v);
+}
+
+quire32_t p32_qneg(quire32_t q)
+{
+  return q32_negate(q);
+}
+
+quire32_t p32_qabs(quire32_t q)
+{
+  return (q.v[7] & Q16_SIGN) ? q32_negate(q) : q;
+}
+
+quire32_t p32_qadd(quire32_t q, posit32_t a)
+{
+  if (q32_is_nar(&q) || a.v == POSIT32_NAR_BITS)
+    return QUIRE32_NAR;
+  return q32_add(q, q32_from_posit(a.v));
+}
+
+quire32_t p32_qsub(quire32_t q, posit32_t a)
+{
+  if (q32_is_nar(&q) || a.v == POSIT32_NAR_BITS)
+    return QUIRE32_NAR;
+  return q32_add(q, q32_from_posit(negate_bits32(a.v)));
+}
+
+quire32_t p32_qaddq(quire32_t q, quire32_t t)
+{
+  if (q32_is_nar(&q) || q32_is_nar(&t))
+    return QUIRE32_NAR;
+  return q32_add(q, t);
+}
+
+quire32_t p32_qsubq(quire32_t q, quire32_t t)
+{
+  if (q32_is_nar(&q) || q32_is_nar(&t))
+    return QUIRE32_NAR;
+  return q32_add(q, q32_negate(t));
+}
+
+quire32_t p32_qmuladd(quire32_t q, posit32_t a, posit32_t b)
+{
+  if (q32_is_nar(&q) || a.v == POSIT32_NAR_BITS || b.v == POSIT32_NAR_BITS)
+    return QUIRE32_NAR;
+  return q32_add(q, q32_product(a.v, b.v));
+}
+
+quire32_t p32_qmulsub(quire32_t q, posit32_t a, posit32_t b)
+{
+  if (q32_is_nar(&q) || a.v == POSIT32_NAR_BITS || b.v == POSIT32_NAR_BITS)
+    return QUIRE32_NAR;
+  return q32_add(q, q32_product(negate_bits32(a.v), b.v));
+}
+
+posit32_t p32_qtop(quire32_t q)
+{
+  int sign, i, top, shift, w, b, sticky = 0;
+  uint64_t sig;
+
+  if (q32_is_nar(&q))
+    return mk32(POSIT32_NAR_BITS);
+  sign = (q.v[7] & Q16_SIGN) != 0;
+  if (sign)
+    q = q32_negate(q);
+  for (i = Q32_LIMBS - 1; i >= 0 && q.v[i] == 0; i--)
+    continue;
+  if (i < 0)
+    return mk32(POSIT32_ZERO_BITS);
+  top = 64 * i + 63 - clz64(q.v[i]);
+  shift = top - 62;
+  if (shift <= 0) {
+    sig = q.v[0] << -shift;
+  } else {
+    w = shift / 64;
+    b = shift % 64;
+    sig = q.v[w] >> b;
+    if (b != 0 && w < Q32_LIMBS - 1)
+      sig |= q.v[w + 1] << (64 - b);
+    sticky = b != 0 && (q.v[w] & ((UINT64_C(1) << b) - 1)) != 0;
+    for (int j = 0; j < w; j++)
+      sticky |= q.v[j] != 0;
+  }
+  return mk32(encode32(sign, top - Q32_FRAC_BITS, sig, sticky));
+}
+
+/* ---------- posit32: rounding by exact comparison with midpoints ---------- */
+
+/* Value of the rounding midpoint between the positive posits u and u + 1:
+   the 33-bit posit u followed by a 1 bit.  0 < u < maxPos.  At most 30
+   significant bits, so exact as a double.  */
+static double mid_value32(uint32_t u)
+{
+  uint64_t x = (uint64_t)((((uint64_t)u << 1) | 1) & UINT64_C(0xFFFFFFFF))
+               << 32;
+  uint64_t y;
+  int k, r;
+
+  if (x >> 63) {
+    k = clz64(~x); /* at most 32: bits 31..0 of ~x are 1 */
+    r = k - 1;
+  } else {
+    k = clz64(x);
+    r = -k;
+  }
+  y = x << (k + 1); /* k + 1 <= 33 */
+  return ldexp(1.0 + ldexp((double)(y << 2), -64), 4 * r + (int)(y >> 62));
+}
+
+/* The midpoint between u and u + 1 as M * 2^e.  */
+static void mid_dyadic32(uint32_t u, uint64_t *m, int *e)
+{
+  int ex;
+  double f = frexp(mid_value32(u), &ex);
+  *m = (uint64_t)ldexp(f, 53);
+  *e = ex - 53;
+}
+
+/* cmp(ctx, M, e) gives the sign of (exact value - M * 2^e) for a positive
+   exact value.  */
+typedef int (*mid_cmp_fn)(const void *ctx, uint64_t m, int e);
+
+/* The exact positive value rounded per Section 4.1, by walking from the
+   guess c (a positive posit) to the posit whose midpoints bracket it.  */
+static uint32_t walk32(uint32_t c, mid_cmp_fn cmp, const void *ctx)
+{
+  uint64_t m;
+  int e, r;
+
+  for (;;) {
+    if (c > POSIT32_MINPOS_BITS) {
+      mid_dyadic32(c - 1, &m, &e);
+      r = cmp(ctx, m, e);
+      if (r < 0) {
+        c--;
+        continue;
+      }
+      if (r == 0)
+        return (c & 1) ? c - 1 : c;
+    }
+    if (c < POSIT32_MAXPOS_BITS) {
+      mid_dyadic32(c, &m, &e);
+      r = cmp(ctx, m, e);
+      if (r > 0) {
+        c++;
+        continue;
+      }
+      if (r == 0)
+        return (c & 1) ? c + 1 : c;
+    }
+    return c;
+  }
+}
+
+/* A positive guess as a posit32 in [minPos, maxPos].  */
+static uint32_t guess32(double x)
+{
+  if (!(x > 0)) /* NaN or not positive: start anywhere */
+    return POSIT32_ONE_BITS;
+  return p32_from_double(x).v;
+}
+
+/* ---------- posit32: 6.3 Conversions to and from decimal strings ---------- */
+
+typedef struct {
+  const big *n;
+  int q;
+} dec_ctx;
+
+static int cmp_decimal(const void *ctx, uint64_t m, int e)
+{
+  const dec_ctx *d = ctx;
+  return cmp_dec_bin(d->n, d->q, m, e);
+}
+
+static uint32_t round_decimal32(const big *n, int q, double guess)
+{
+  dec_ctx d;
+  d.n = n;
+  d.q = q;
+  return walk32(guess32(guess), cmp_decimal, &d);
+}
+
+posit32_t p32_from_str(const char *s, bool *valid)
+{
+  posit32_t r = { .v = POSIT32_NAR_BITS };
+  decimal d;
+  int kind = parse_decimal(s, &d);
+
+  if (kind == 2) {
+    if (d.ndig == 0) {
+      r.v = POSIT32_ZERO_BITS;
+    } else {
+      long mag = d.q + d.ndig - 1; /* the value is in [10^mag, 10^(mag+1)) */
+      if (mag >= 37) /* at least 10^37 > maxPos */
+        r.v = POSIT32_MAXPOS_BITS;
+      else if (mag <= -38) /* below 10^-37 < minPos */
+        r.v = POSIT32_MINPOS_BITS;
+      else
+        r.v = round_decimal32(&d.n, (int)d.q, decimal_guess(&d));
+      if (d.neg)
+        r.v = negate_bits32(r.v);
+    }
+  }
+  if (valid)
+    *valid = kind != 0;
+  return r;
+}
+
+/* As shortest16, for posit32: the shortest decimal D * 10^q that converts
+   back to p (at most 10 digits), the nearest to x = M * 2^e among those,
+   ties to an even last digit.  */
+static void shortest32(uint32_t p, uint64_t m, int e, double x, uint64_t *d,
+                       int *q)
+{
+  big one, t;
+  int k = (int)floor(log10(x));
+
+  big_set(&one, 1);
+  while (cmp_dec_bin(&one, k, m, e) > 0)
+    k--;
+  while (cmp_dec_bin(&one, k + 1, m, e) <= 0)
+    k++;
+
+  for (int nd = 1;; nd++) {
+    int qq = k - nd + 1;
+    uint64_t f = (uint64_t)floor(x / pow(10.0, qq)), c;
+    int okf, okc;
+
+    for (;;) {
+      big_set(&t, f);
+      if (f > 0 && cmp_dec_bin(&t, qq, m, e) > 0) {
+        f--;
+        continue;
+      }
+      big_set(&t, f + 1);
+      if (cmp_dec_bin(&t, qq, m, e) <= 0) {
+        f++;
+        continue;
+      }
+      break;
+    }
+    big_set(&t, f);
+    if (cmp_dec_bin(&t, qq, m, e) == 0) {
+      *d = f;
+      *q = qq;
+      return;
+    }
+    c = f + 1;
+    okf = f > 0 && round_decimal32(&t, qq, (double)f * pow(10.0, qq)) == p;
+    big_set(&t, c);
+    okc = round_decimal32(&t, qq, (double)c * pow(10.0, qq)) == p;
+    if (okf && okc) {
+      int r;
+      big_set(&t, 10 * f + 5);
+      r = cmp_dec_bin(&t, qq - 1, m, e);
+      okf = r > 0 || (r == 0 && f % 2 == 0);
+      okc = !okf;
+    }
+    if (okf || okc) {
+      *d = okf ? f : c;
+      *q = qq;
+      return;
+    }
+  }
+}
+
+int p32_to_str(char *s, size_t size, posit32_t a)
+{
+  char buf[48];
+  int len;
+
+  if (a.v == POSIT32_NAR_BITS) {
+    len = sprintf(buf, "NaR");
+  } else if (a.v == POSIT32_ZERO_BITS) {
+    len = sprintf(buf, "0");
+  } else {
+    uint32_t p = (a.v >> 31) ? negate_bits32(a.v) : a.v;
+    unpacked32 u = decode32(p);
+    uint64_t d;
+    int q;
+
+    /* 28 significant bits: value = (sig >> 4) * 2^(scale - 27).  */
+    shortest32(p, u.sig >> 4, u.scale - 27, p32_to_double(mk32(p)), &d, &q);
+    len = format_decimal(buf, (a.v >> 31) != 0, d, q);
+  }
+  return copy_out(s, size, buf, len);
+}
+
+/* ---------- posit32: exact comparisons for sqrt, rsqrt and hypot ---------- */
+
+/* *a += *b.  */
+static void big_add(big *a, const big *b)
+{
+  uint64_t c = 0;
+  int n = a->n > b->n ? a->n : b->n;
+
+  for (int i = 0; i < n; i++) {
+    c += (uint64_t)a->w[i] + b->w[i];
+    a->w[i] = (uint32_t)c;
+    c >>= 32;
+  }
+  a->n = n;
+  if (c != 0 && n < BIG_LIMBS)
+    a->w[a->n++] = (uint32_t)c;
+}
+
+/* Strip trailing zero bits: m * 2^e with m odd (m != 0).  */
+static void make_odd(uint64_t *m, int *e)
+{
+  while (!(*m & 1)) {
+    *m >>= 1;
+    (*e)++;
+  }
+}
+
+/* b = m^2 * 2^s, for odd m < 2^32 and s >= 0.  */
+static void big_square_shl(big *b, uint64_t m, int s)
+{
+  big_set(b, m);
+  big_mul_add(b, (uint32_t)m, 0);
+  big_shl(b, s);
+}
+
+/* |x| = odd * 2^e, for x not zero or NaR.  odd < 2^28.  */
+static void odd_form32(uint32_t x, uint64_t *odd, int *e)
+{
+  unpacked32 u = decode32(x);
+  *odd = u.sig;
+  *e = u.scale - 31;
+  make_odd(odd, e);
+}
+
+typedef struct {
+  uint64_t x; /* positive x = x * 2^ex, x odd */
+  int ex;
+  uint64_t y; /* second operand for hypot, y * 2^ey (0 if none) */
+  int ey;
+} sq_ctx;
+
+/* sign(1/sqrt(x) - m) = sign(1 - m^2 x).  */
+static int cmp_rsqrt(const void *ctx, uint64_t m, int e)
+{
+  const sq_ctx *c = ctx;
+  big lhs, rhs;
+  int k;
+
+  make_odd(&m, &e);
+  k = 2 * e + c->ex; /* m^2 x = m^2 * c->x * 2^k */
+  big_square_shl(&rhs, m, 0);
+  big_mul_add(&rhs, (uint32_t)c->x, 0);
+  big_set(&lhs, 1);
+  if (k >= 0)
+    big_shl(&rhs, k);
+  else
+    big_shl(&lhs, -k);
+  return big_cmp(&lhs, &rhs);
+}
+
+/* sign(sqrt(x^2 + y^2) - m) = sign(x^2 + y^2 - m^2).  */
+static int cmp_hypot(const void *ctx, uint64_t m, int e)
+{
+  const sq_ctx *c = ctx;
+  big s, t;
+  int lo;
+
+  make_odd(&m, &e);
+  lo = 2 * e < 2 * c->ex ? 2 * e : 2 * c->ex;
+  if (2 * c->ey < lo)
+    lo = 2 * c->ey;
+  big_square_shl(&s, c->x, 2 * c->ex - lo);
+  big_square_shl(&t, c->y, 2 * c->ey - lo);
+  big_add(&s, &t);
+  big_square_shl(&t, m, 2 * e - lo);
+  return big_cmp(&s, &t);
+}
+
+/* ---------- posit32: double-double kernels ----------
+
+   The posit16 elementary functions round a double result and take the
+   few inputs where that fails from tables found by exhaustive search.
+   Neither carries over: a double is only about 2^-24 wider than a posit32
+   midpoint, so thousands of inputs per function would round wrongly, and
+   2^64 input pairs cannot be searched.  Instead every posit32 function is
+   evaluated in double-double arithmetic, with a relative error estimated
+   below 2^-95.  round_dd32 then compares the result exactly with the
+   nearest midpoints.  A result within 2^-80 of a midpoint is checked
+   for an exact tie where one is possible (pow, compoundn, rootn), and the
+   functions that have exact ties at simple inputs (exp2 and exp10 at
+   integers, and so on) handle those inputs exactly before getting here.
+   Every other function is transcendental at every input where it is not
+   handled exactly, so its result is never a midpoint; being within 2^-80
+   of one without being on it is possible in principle but would take
+   about 2^51 random inputs to see once.  */
+
+static const dd DD_PI = { 0x1.921fb54442d18p+1, 0x1.1a62633145c07p-53 };
+static const dd DD_PIO2 = { 0x1.921fb54442d18p+0, 0x1.1a62633145c07p-54 };
+static const dd DD_LN10 = { 0x1.26bb1bbb55516p+1, -0x1.f48ad494ea3e9p-53 };
+
+/* ln 2 in three parts for argument reduction: k * LN2_C1 and k * LN2_C2
+   are exact for |k| < 2^9.  */
+#define LN2_C1 0x1.62e42fefa3800p-1
+#define LN2_C2 0x1.ef35793c76600p-45
+#define LN2_C3 0x1.3007e5ed5e81ep-89
+#define INV_LN2 0x1.71547652b82fep+0
+
+/* 1/n! as double-doubles (from MPFR).  */
+static const dd DD_INV_FACT[31] = {
+  { 0x1.0000000000000p+0, 0x0.0p+0 }, /* 1/0! */
+  { 0x1.0000000000000p+0, 0x0.0p+0 }, /* 1/1! */
+  { 0x1.0000000000000p-1, 0x0.0p+0 }, /* 1/2! */
+  { 0x1.5555555555555p-3, 0x1.5555555555555p-57 }, /* 1/3! */
+  { 0x1.5555555555555p-5, 0x1.5555555555555p-59 }, /* 1/4! */
+  { 0x1.1111111111111p-7, 0x1.1111111111111p-63 }, /* 1/5! */
+  { 0x1.6c16c16c16c17p-10, -0x1.f49f49f49f49fp-65 }, /* 1/6! */
+  { 0x1.a01a01a01a01ap-13, 0x1.a01a01a01a01ap-73 }, /* 1/7! */
+  { 0x1.a01a01a01a01ap-16, 0x1.a01a01a01a01ap-76 }, /* 1/8! */
+  { 0x1.71de3a556c734p-19, -0x1.c154f8ddc6c00p-73 }, /* 1/9! */
+  { 0x1.27e4fb7789f5cp-22, 0x1.cbbc05b4fa99ap-76 }, /* 1/10! */
+  { 0x1.ae64567f544e4p-26, -0x1.c062e06d1f209p-80 }, /* 1/11! */
+  { 0x1.1eed8eff8d898p-29, -0x1.2aec959e14c06p-83 }, /* 1/12! */
+  { 0x1.6124613a86d09p-33, 0x1.f28e0cc748ebep-87 }, /* 1/13! */
+  { 0x1.93974a8c07c9dp-37, 0x1.05d6f8a2efd1fp-92 }, /* 1/14! */
+  { 0x1.ae7f3e733b81fp-41, 0x1.1d8656b0ee8cbp-97 }, /* 1/15! */
+  { 0x1.ae7f3e733b81fp-45, 0x1.1d8656b0ee8cbp-101 }, /* 1/16! */
+  { 0x1.952c77030ad4ap-49, 0x1.ac981465ddc6cp-103 }, /* 1/17! */
+  { 0x1.6827863b97d97p-53, 0x1.eec01221a8b0bp-107 }, /* 1/18! */
+  { 0x1.2f49b46814157p-57, 0x1.2650f61dbdcb4p-112 }, /* 1/19! */
+  { 0x1.e542ba4020225p-62, 0x1.ea72b4afe3c2fp-120 }, /* 1/20! */
+  { 0x1.71b8ef6dcf572p-66, -0x1.d043ae40c4647p-120 }, /* 1/21! */
+  { 0x1.0ce396db7f853p-70, -0x1.aebcdbd20331cp-124 }, /* 1/22! */
+  { 0x1.761b41316381ap-75, -0x1.3423c7d91404fp-130 }, /* 1/23! */
+  { 0x1.f2cf01972f578p-80, -0x1.9ada5fcc1ab14p-135 }, /* 1/24! */
+  { 0x1.3f3ccdd165fa9p-84, -0x1.58ddadf344487p-139 }, /* 1/25! */
+  { 0x1.88e85fc6a4e5ap-89, -0x1.71c37ebd16540p-143 }, /* 1/26! */
+  { 0x1.d1ab1c2dccea3p-94, 0x1.054d0c78aea14p-149 }, /* 1/27! */
+  { 0x1.0a18a2635085dp-98, 0x1.b9e2e28e1aa54p-153 }, /* 1/28! */
+  { 0x1.259f98b4358adp-103, 0x1.eaf8c39dd9bc5p-157 }, /* 1/29! */
+  { 0x1.3932c5047d60ep-108, 0x1.832b7b530a627p-162 }, /* 1/30! */
+};
+
+static dd dd_scale(dd a, int k)
+{
+  return dd_make(ldexp(a.hi, k), ldexp(a.lo, k));
+}
+
+static dd dd_d(double x)
+{
+  return dd_make(x, 0.0);
+}
+
+/* sqrt(a), a > 0: one Newton step from the double square root.  */
+static dd ddx_sqrt(dd a)
+{
+  double s = sqrt(a.hi);
+  dd r = dd_sub(a, two_prod(s, s));
+  return quick_two_sum(s, r.hi / (2.0 * s));
+}
+
+/* e^a - 1 for |a| <= 0.5: the Taylor series of a/32 (14 terms, error
+   below 2^-110), then five doublings expm1(2r) = 2 expm1(r) + expm1(r)^2,
+   which keep the relative error.  */
+static dd ddx_expm1_small(dd a)
+{
+  dd r = dd_scale(a, -5), p = DD_INV_FACT[14];
+
+  for (int n = 13; n >= 1; n--)
+    p = dd_add(DD_INV_FACT[n], dd_mul(r, p));
+  p = dd_mul(r, p);
+  for (int i = 0; i < 5; i++)
+    p = dd_add(dd_mul_d(p, 2.0), dd_mul(p, p));
+  return p;
+}
+
+/* e^a for |a| <= 90.  a = k ln2 + r with |r| <= ln2/2, the reduction done
+   with ln 2 in three parts so that it loses nothing.  */
+static dd ddx_exp(dd a)
+{
+  double k = floor(a.hi * INV_LN2 + 0.5);
+  dd r = dd_sub(a, dd_d(k * LN2_C1));
+
+  r = dd_sub(r, dd_d(k * LN2_C2));
+  r = dd_sub(r, dd_d(k * LN2_C3));
+  return dd_scale(dd_add(DD_ONE, ddx_expm1_small(r)), (int)k);
+}
+
+/* e^a - 1 for a <= 90, with small relative error for small a.  */
+static dd ddx_expm1(dd a)
+{
+  if (fabs(a.hi) <= 0.5)
+    return ddx_expm1_small(a);
+  if (a.hi < -50.0) /* -1 + e^a, e^a < 2^-72: rounds as -1 does */
+    return dd_d(-1.0);
+  return dd_sub(ddx_exp(a), DD_ONE);
+}
+
+static dd ddx_log(dd a);
+
+/* log(1 + u) for u > -1, with small relative error for small u:
+   2 atanh(v), v = u / (2 + u), for |u| < 1/4 (then v^2 < 0.021 and 21
+   terms give 2^-118).  */
+static dd ddx_log1p(dd u)
+{
+  dd v, v2, p;
+
+  if (fabs(u.hi) >= 0.25)
+    return ddx_log(dd_add(DD_ONE, u));
+  v = dd_div(u, dd_add(dd_d(2.0), u));
+  v2 = dd_mul(v, v);
+  p = DD_INV_ODD[20];
+  for (int k = 19; k >= 0; k--)
+    p = dd_add(DD_INV_ODD[k], dd_mul(v2, p));
+  return dd_mul_d(dd_mul(v, p), 2.0);
+}
+
+/* log(a) for 2^-125 < a < 2^125.  Near 1 through ddx_log1p, for relative
+   accuracy; elsewhere y = log(a.hi) refined by log(a e^-y) = w - w^2/2,
+   w = a e^-y - 1 = O(2^-52).  */
+static dd ddx_log(dd a)
+{
+  double y;
+  dd w;
+
+  if (a.hi > 0.75 && a.hi < 1.25)
+    return ddx_log1p(dd_sub(a, DD_ONE));
+  y = log(a.hi);
+  w = dd_sub(dd_mul(a, ddx_exp(dd_d(-y))), DD_ONE);
+  w = dd_sub(w, dd_mul_d(dd_mul(w, w), 0.5));
+  return dd_add(dd_d(y), w);
+}
+
+/* sin(r) and cos(r) for |r| <= 0.8, by their Taylor series to the r^29
+   and r^30 terms (error below 2^-110).  */
+static void ddx_sincos(dd r, dd *s, dd *c)
+{
+  dd r2 = dd_mul(r, r), p;
+
+  p = DD_INV_FACT[29];
+  for (int n = 27; n >= 1; n -= 2)
+    p = dd_sub(DD_INV_FACT[n], dd_mul(r2, p));
+  *s = dd_mul(r, p);
+  p = DD_INV_FACT[30];
+  for (int n = 28; n >= 0; n -= 2)
+    p = dd_sub(DD_INV_FACT[n], dd_mul(r2, p));
+  *c = p;
+}
+
+/* 2/pi in binary: TWO_OVER_PI[w] holds bits 32w+1 .. 32w+32 after the
+   binary point (from MPFR).  */
+static const uint32_t TWO_OVER_PI[12] = {
+  0xA2F9836E, 0x4E441529, 0xFC2757D1, 0xF534DDC0, 0xDB629599, 0x3C439041,
+  0xFE5163AB, 0xDEBBC561, 0xB7246E3A, 0x424DD2E0, 0x06492EEA, 0x09D1921C,
+};
+
+static uint32_t word_at(const uint32_t *p, int n, int i)
+{
+  return i >= 0 && i < n ? p[i] : 0;
+}
+
+/* Bits pos .. pos + 63 of the little-endian integer p[0..n-1], pos >= 0. */
+static uint64_t bits64_at(const uint32_t *p, int n, int pos)
+{
+  int w = pos >> 5, s = pos & 31;
+  uint64_t lo = (uint64_t)word_at(p, n, w)
+                | ((uint64_t)word_at(p, n, w + 1) << 32);
+
+  if (s == 0)
+    return lo;
+  return (lo >> s) | ((uint64_t)word_at(p, n, w + 2) << (64 - s));
+}
+
+/* Payne-Hanek reduction.  x = X * 2^e > 0 with X < 2^28 an integer and
+   e <= 93.  Returns the quadrant q (mod 4) and sets *r = x - q pi/2, with
+   |r| <= pi/4.
+
+   x * 2/pi mod 4 only needs the bits of 2/pi from about 2^(-e) down:
+   higher bits contribute multiples of 4.  Eight words (256 bits) from
+   there give the fraction to at least 223 bits, so even an x within
+   2^-100 of a multiple of pi/2 (no posit32 comes nearly that close)
+   keeps over 120 significant bits.  */
+static int reduce_pio2(uint64_t X, int e, dd *r)
+{
+  int w0 = e - 2 > 0 ? (e - 2) / 32 : 0;
+  int B = 32 * (w0 + 8) - e; /* the binary point of the product */
+  uint32_t p[9];
+  uint64_t carry = 0, f2, f1, f0, hi, lo;
+  int q, neg, ex = -192;
+  dd f;
+
+  for (int j = 0; j < 8; j++) {
+    carry += (uint64_t)TWO_OVER_PI[w0 + 7 - j] * X;
+    p[j] = (uint32_t)carry;
+    carry >>= 32;
+  }
+  p[8] = (uint32_t)carry;
+  q = (int)(bits64_at(p, 9, B) & 3);
+  f2 = bits64_at(p, 9, B - 64); /* B >= 223, so B - 192 >= 31 */
+  f1 = bits64_at(p, 9, B - 128);
+  f0 = bits64_at(p, 9, B - 192);
+  neg = (int)(f2 >> 63);
+  if (neg) { /* fraction >= 1/2: take fraction - 1 in the next quadrant */
+    f0 = ~f0 + 1;
+    f1 = ~f1 + (f0 == 0);
+    f2 = ~f2 + (f0 == 0 && f1 == 0);
+    q++;
+  }
+  /* The fraction is (f2 f1 f0) * 2^ex; normalize it.  */
+  for (int i = 0; i < 2 && f2 == 0; i++) {
+    f2 = f1;
+    f1 = f0;
+    f0 = 0;
+    ex -= 64;
+  }
+  if (f2 == 0) {
+    *r = dd_d(0.0); /* cannot happen: pi is irrational */
+    return q & 3;
+  }
+  {
+    int lz = clz64(f2);
+    if (lz) {
+      f2 = (f2 << lz) | (f1 >> (64 - lz));
+      f1 = (f1 << lz) | (f0 >> (64 - lz));
+      ex -= lz;
+    }
+  }
+  hi = f2 >> 11;                              /* 53 bits */
+  lo = ((f2 & 0x7FF) << 42) | (f1 >> 22);     /* the next 53 */
+  f = quick_two_sum(ldexp((double)hi, ex + 139), ldexp((double)lo, ex + 86));
+  *r = dd_mul(f, DD_PIO2);
+  if (neg)
+    *r = dd_neg(*r);
+  return q & 3;
+}
+
+/* x reduced modulo pi/2: x = q pi/2 + r.  */
+static int reduce32(uint32_t x, double xd, dd *r)
+{
+  uint64_t X;
+  int e;
+  unpacked32 u;
+  int q;
+
+  if (fabs(xd) < 0.78) {
+    *r = dd_d(xd);
+    return 0;
+  }
+  u = decode32(x);
+  X = u.sig >> 4;
+  e = u.scale - 27;
+  q = reduce_pio2(X, e, r);
+  if (u.sign) {
+    *r = dd_neg(*r);
+    q = (4 - q) & 3;
+  }
+  return q;
+}
+
+/* atan(u) for any dd u.  For |u| <= 1, y = atan(u.hi) is refined by
+   atan(u) = y + atan((u - t) / (1 + u t)), t = tan(y); the argument of the
+   second atan is O(2^-52), so atan of it is the argument itself to
+   2^-150.  For |u| > 1, atan(u) = pi/2 - atan(1/u).  */
+static dd ddx_atan(dd u)
+{
+  int neg = u.hi < 0, inv;
+  double y;
+  dd s, c, t, res;
+
+  if (u.hi == 0.0)
+    return u;
+  if (neg)
+    u = dd_neg(u);
+  inv = u.hi > 1.0;
+  if (inv)
+    u = dd_div(DD_ONE, u);
+  y = atan(u.hi);
+  ddx_sincos(dd_d(y), &s, &c);
+  t = dd_div(s, c);
+  res = dd_add(dd_d(y),
+               dd_div(dd_sub(u, t), dd_add(DD_ONE, dd_mul(u, t))));
+  if (inv)
+    res = dd_sub(DD_PIO2, res);
+  return neg ? dd_neg(res) : res;
+}
+
+/* ---------- posit32: rounding a double-double result ---------- */
+
+#define AMBIG32 (-80) /* closer than 2^-80 to a midpoint: check for a tie */
+
+/* tie(ctx, m, e) says whether the exact result is exactly m * 2^e (m
+   odd), a midpoint.  */
+typedef int (*tie_fn32)(const void *ctx, uint64_t m, int e);
+
+/* Round y = y.hi + y.lo per Section 4.1: NaN gives NaR, infinities
+   saturate.  The value is compared with the midpoints on either side of
+   the posit nearest y.hi; see round_dd16.  */
+static uint32_t round_dd32(dd y, tie_fn32 tie, const void *ctx)
+{
+  int sign = 0;
+  uint32_t c, r;
+
+  if (isnan(y.hi))
+    return POSIT32_NAR_BITS;
+  if (y.hi == 0.0)
+    return POSIT32_ZERO_BITS;
+  if (y.hi < 0) {
+    y = dd_neg(y);
+    sign = 1;
+  }
+  if (isinf(y.hi))
+    return sign ? negate_bits32(POSIT32_MAXPOS_BITS) : POSIT32_MAXPOS_BITS;
+  c = p32_from_double(y.hi).v;
+  r = c;
+  for (int side = 0; side < 2; side++) {
+    uint32_t lo = side ? c : c - 1;
+    double m, d;
+
+    if (lo == 0 || lo == POSIT32_MAXPOS_BITS)
+      continue;
+    m = mid_value32(lo);
+    d = (y.hi - m) + y.lo;
+    if (fabs(d) < ldexp(m, AMBIG32)) {
+      uint64_t mo;
+      int me;
+      odd_form_double(m, &mo, &me);
+      if (tie && tie(ctx, mo, me))
+        r = (lo & 1) ? lo + 1 : lo;
+      else
+        r = d > 0 ? lo + 1 : lo;
+      break;
+    }
+    if (side == 0 && d < 0) {
+      r = lo;
+      break;
+    }
+    if (side == 1 && d > 0) {
+      r = lo + 1;
+      break;
+    }
+  }
+  return sign ? negate_bits32(r) : r;
+}
+
+/* e^t, saturating.  */
+static uint32_t exp_round32(dd t, tie_fn32 tie, const void *ctx)
+{
+  if (t.hi > 83.5) /* e^83.5 > maxPos = e^83.18 */
+    return POSIT32_MAXPOS_BITS;
+  if (t.hi < -83.5)
+    return POSIT32_MINPOS_BITS;
+  return round_dd32(ddx_exp(t), tie, ctx);
+}
+
+/* e^t - 1, saturating.  */
+static uint32_t expm1_round32(dd t)
+{
+  if (t.hi > 83.5)
+    return POSIT32_MAXPOS_BITS;
+  return round_dd32(ddx_expm1(t), NULL, NULL);
+}
+
+static int is_integer32(uint32_t x)
+{
+  return round_int32(x, RI_NEAREST) == x;
+}
+
+static uint32_t neg_if32(int neg, uint32_t p)
+{
+  return neg ? negate_bits32(p) : p;
+}
+
+/* ---------- posit32: 5.5 Elementary functions ---------- */
+
+/* Exact: sqrt of X * 2^E with the integer square root of a 62- or 63-bit
+   integer (31 bits of root) and its remainder.  */
+posit32_t p32_sqrt(posit32_t x)
+{
+  unpacked32 u;
+  uint64_t S, R;
+  int E, s, top;
+
+  if (x.v == POSIT32_ZERO_BITS)
+    return x;
+  if (x.v >> 31) /* negative or NaR */
+    return mk32(POSIT32_NAR_BITS);
+  u = decode32(x.v);
+  E = u.scale - 31; /* x = sig * 2^E */
+  s = E % 2 != 0 ? 31 : 30; /* make E - s even */
+  S = (uint64_t)u.sig << s;
+  R = isqrt64(S);
+  top = 63 - clz64(R);
+  return mk32(encode32(0, top + (E - s) / 2, R << (62 - top), S != R * R));
+}
+
+/* Rounded by exact comparison: 1/sqrt(x) > m iff m^2 x < 1.  */
+posit32_t p32_rsqrt(posit32_t x)
+{
+  sq_ctx c;
+  double xd;
+
+  if (x.v == POSIT32_ZERO_BITS || (x.v >> 31))
+    return mk32(POSIT32_NAR_BITS);
+  odd_form32(x.v, &c.x, &c.ex);
+  c.y = 0;
+  c.ey = 0;
+  xd = p32_to_double(x);
+  return mk32(walk32(guess32(1.0 / sqrt(xd)), cmp_rsqrt, &c));
+}
+
+posit32_t p32_exp(posit32_t x)
+{
+  if (x.v == POSIT32_NAR_BITS)
+    return x;
+  if (x.v == POSIT32_ZERO_BITS)
+    return mk32(POSIT32_ONE_BITS);
+  return mk32(exp_round32(dd_d(p32_to_double(x)), NULL, NULL));
+}
+
+posit32_t p32_expm1(posit32_t x)
+{
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  return mk32(expm1_round32(dd_d(p32_to_double(x))));
+}
+
+/* 2^x is irrational unless x is an integer; at integers it is computed
+   exactly (2^-118, for one, is the midpoint between minPos and 2^-116).  */
+posit32_t p32_exp2(posit32_t x)
+{
+  double xd;
+
+  if (x.v == POSIT32_NAR_BITS)
+    return x;
+  xd = p32_to_double(x);
+  if (is_integer32(x.v)) {
+    if (xd > 1000.0)
+      return mk32(POSIT32_MAXPOS_BITS);
+    if (xd < -1000.0)
+      return mk32(POSIT32_MINPOS_BITS);
+    return mk32(encode32(0, (int)xd, UINT64_C(1) << 62, 0));
+  }
+  return mk32(exp_round32(dd_mul_d(DD_LN2, xd), NULL, NULL));
+}
+
+/* 2^x - 1, exactly at integers (2^24 - 1 and -(1 - 2^-29) are
+   midpoints).  */
+posit32_t p32_exp2m1(posit32_t x)
+{
+  double xd;
+
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  xd = p32_to_double(x);
+  if (is_integer32(x.v)) {
+    int k;
+    if (xd > 1000.0)
+      return mk32(POSIT32_MAXPOS_BITS);
+    k = xd < -1000.0 ? -1000 : (int)xd;
+    if (k > 0) {
+      if (k <= 63)
+        return mk32(encode_u64_32(0, (UINT64_C(1) << k) - 1, 0));
+      /* 2^k - 1 = 2^(k-1) (2 - 2^(1-k)): just below 2^k.  */
+      return mk32(encode32(0, k - 1, UINT64_MAX >> 1, 1));
+    }
+    /* -(1 - 2^k) = -(2^-k - 1) 2^k.  */
+    if (-k <= 63)
+      return mk32(encode_u64_32(1, (UINT64_C(1) << -k) - 1, k));
+    return mk32(encode32(1, -1, UINT64_MAX >> 1, 1));
+  }
+  return mk32(expm1_round32(dd_mul_d(DD_LN2, xd)));
+}
+
+static const uint64_t POW10_U64[20] = {
+  UINT64_C(1), UINT64_C(10), UINT64_C(100), UINT64_C(1000),
+  UINT64_C(10000), UINT64_C(100000), UINT64_C(1000000),
+  UINT64_C(10000000), UINT64_C(100000000), UINT64_C(1000000000),
+  UINT64_C(10000000000), UINT64_C(100000000000), UINT64_C(1000000000000),
+  UINT64_C(10000000000000), UINT64_C(100000000000000),
+  UINT64_C(1000000000000000), UINT64_C(10000000000000000),
+  UINT64_C(100000000000000000), UINT64_C(1000000000000000000),
+  UINT64_C(10000000000000000000),
+};
+
+/* 10^x is rational only at integers.  For 0 <= x <= 19 it is computed
+   exactly; beyond that 10^x and 10^x - 1 have odd parts far longer than
+   any midpoint's, and for negative integers they are not dyadic.  */
+posit32_t p32_exp10(posit32_t x)
+{
+  double xd;
+
+  if (x.v == POSIT32_NAR_BITS)
+    return x;
+  xd = p32_to_double(x);
+  if (xd >= 0 && xd <= 19 && is_integer32(x.v))
+    return mk32(encode_u64_32(0, POW10_U64[(int)xd], 0));
+  return mk32(exp_round32(dd_mul_d(DD_LN10, xd), NULL, NULL));
+}
+
+/* 10^x - 1 (10^7 - 1 is a midpoint).  */
+posit32_t p32_exp10m1(posit32_t x)
+{
+  double xd;
+
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  xd = p32_to_double(x);
+  if (xd >= 1 && xd <= 19 && is_integer32(x.v))
+    return mk32(encode_u64_32(0, POW10_U64[(int)xd] - 1, 0));
+  return mk32(expm1_round32(dd_mul_d(DD_LN10, xd)));
+}
+
+/* The logarithms of rationals are irrational except at exact powers,
+   where the result is an integer and so a posit, never a midpoint.  */
+static uint32_t log_common32(posit32_t x, int p1, const dd *base)
+{
+  double xd;
+  dd y;
+
+  if (x.v == POSIT32_NAR_BITS)
+    return x.v;
+  xd = p32_to_double(x);
+  if (p1) {
+    if (xd <= -1.0)
+      return POSIT32_NAR_BITS;
+    if (xd == 0.0)
+      return POSIT32_ZERO_BITS;
+    y = ddx_log1p(dd_d(xd));
+  } else {
+    if (xd <= 0.0)
+      return POSIT32_NAR_BITS;
+    if (xd == 1.0)
+      return POSIT32_ZERO_BITS;
+    y = ddx_log(dd_d(xd));
+  }
+  if (base)
+    y = dd_div(y, *base);
+  return round_dd32(y, NULL, NULL);
+}
+
+posit32_t p32_log(posit32_t x) { return mk32(log_common32(x, 0, NULL)); }
+posit32_t p32_logp1(posit32_t x) { return mk32(log_common32(x, 1, NULL)); }
+posit32_t p32_log2(posit32_t x) { return mk32(log_common32(x, 0, &DD_LN2)); }
+posit32_t p32_log2p1(posit32_t x)
+{
+  return mk32(log_common32(x, 1, &DD_LN2));
+}
+posit32_t p32_log10(posit32_t x)
+{
+  return mk32(log_common32(x, 0, &DD_LN10));
+}
+posit32_t p32_log10p1(posit32_t x)
+{
+  return mk32(log_common32(x, 1, &DD_LN10));
+}
+
+enum trig32 { T_SIN, T_COS, T_TAN };
+
+static uint32_t trig_common32(posit32_t x, enum trig32 f)
+{
+  double xd;
+  dd r, s, c, y;
+  int q;
+
+  if (x.v == POSIT32_NAR_BITS)
+    return x.v;
+  if (x.v == POSIT32_ZERO_BITS)
+    return f == T_COS ? POSIT32_ONE_BITS : POSIT32_ZERO_BITS;
+  xd = p32_to_double(x);
+  q = reduce32(x.v, xd, &r);
+  ddx_sincos(r, &s, &c);
+  switch (f) {
+  case T_SIN:
+    y = (q & 1) ? c : s;
+    if (q & 2)
+      y = dd_neg(y);
+    break;
+  case T_COS:
+    y = (q & 1) ? s : c;
+    if (q == 1 || q == 2)
+      y = dd_neg(y);
+    break;
+  default:
+    y = (q & 1) ? dd_neg(dd_div(c, s)) : dd_div(s, c);
+    break;
+  }
+  return round_dd32(y, NULL, NULL);
+}
+
+posit32_t p32_sin(posit32_t x) { return mk32(trig_common32(x, T_SIN)); }
+posit32_t p32_cos(posit32_t x) { return mk32(trig_common32(x, T_COS)); }
+posit32_t p32_tan(posit32_t x) { return mk32(trig_common32(x, T_TAN)); }
+
+/* sinpi, cospi and tanpi reduce the argument exactly, as for posit16:
+   every posit32 of magnitude >= 1/2 is a multiple of 2^-28, so the
+   subtractions from 1/2, 1 and 2 below are exact.  The only rational
+   values are 0, +-1/2 (not at dyadic arguments) and +-1, all found
+   exactly here.  */
+posit32_t p32_sinpi(posit32_t x)
+{
+  double xd, a, s;
+  dd sn, cs;
+
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  xd = p32_to_double(x);
+  a = fmod(fabs(xd), 2.0);
+  s = xd < 0 ? -1.0 : 1.0;
+  if (a >= 1.0) {
+    a -= 1.0;
+    s = -s;
+  }
+  if (a > 0.5)
+    a = 1.0 - a; /* a in [0, 1/2] */
+  if (a == 0.0)
+    return mk32(POSIT32_ZERO_BITS);
+  if (a == 0.5)
+    return mk32(s > 0 ? POSIT32_ONE_BITS : negate_bits32(POSIT32_ONE_BITS));
+  if (a <= 0.25) {
+    ddx_sincos(dd_mul_d(DD_PI, a), &sn, &cs);
+    return mk32(neg_if32(s < 0, round_dd32(sn, NULL, NULL)));
+  }
+  ddx_sincos(dd_mul_d(DD_PI, 0.5 - a), &sn, &cs);
+  return mk32(neg_if32(s < 0, round_dd32(cs, NULL, NULL)));
+}
+
+posit32_t p32_cospi(posit32_t x)
+{
+  double a;
+  int neg = 0;
+  dd sn, cs;
+
+  if (x.v == POSIT32_NAR_BITS)
+    return x;
+  a = fmod(fabs(p32_to_double(x)), 2.0);
+  if (a > 1.0)
+    a = 2.0 - a; /* [0, 1] */
+  if (a > 0.5) {
+    a = 1.0 - a;
+    neg = 1;
+  }
+  if (a == 0.5)
+    return mk32(POSIT32_ZERO_BITS);
+  if (a == 0.0)
+    return mk32(neg_if32(neg, POSIT32_ONE_BITS));
+  if (a <= 0.25) {
+    ddx_sincos(dd_mul_d(DD_PI, a), &sn, &cs);
+    return mk32(neg_if32(neg, round_dd32(cs, NULL, NULL)));
+  }
+  ddx_sincos(dd_mul_d(DD_PI, 0.5 - a), &sn, &cs);
+  return mk32(neg_if32(neg, round_dd32(sn, NULL, NULL)));
+}
+
+posit32_t p32_tanpi(posit32_t x)
+{
+  double xd, a;
+  int neg;
+  dd sn, cs;
+
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  xd = p32_to_double(x);
+  a = fmod(fabs(xd), 1.0);
+  neg = xd < 0;
+  if (a > 0.5) {
+    a = 1.0 - a;
+    neg = !neg;
+  }
+  if (a == 0.0)
+    return mk32(POSIT32_ZERO_BITS);
+  if (a == 0.5)
+    return mk32(POSIT32_NAR_BITS); /* pole */
+  if (a == 0.25)
+    return mk32(neg_if32(neg, POSIT32_ONE_BITS));
+  if (a < 0.25) {
+    ddx_sincos(dd_mul_d(DD_PI, a), &sn, &cs);
+    return mk32(neg_if32(neg, round_dd32(dd_div(sn, cs), NULL, NULL)));
+  }
+  ddx_sincos(dd_mul_d(DD_PI, 0.5 - a), &sn, &cs);
+  return mk32(neg_if32(neg, round_dd32(dd_div(cs, sn), NULL, NULL)));
+}
+
+/* asin(x) = atan(x / sqrt((1 - x)(1 + x))) and
+   acos(x) = 2 atan(sqrt((1 - x) / (1 + x))); 1 - x and 1 + x are exact as
+   double-doubles.  */
+static dd asin_dd(double x)
+{
+  dd d = dd_mul(two_sum(1.0, -x), two_sum(1.0, x));
+  return ddx_atan(dd_div(dd_d(x), ddx_sqrt(d)));
+}
+
+static dd acos_dd(double x)
+{
+  dd d = dd_div(two_sum(1.0, -x), two_sum(1.0, x));
+  return dd_mul_d(ddx_atan(ddx_sqrt(d)), 2.0);
+}
+
+/* The ...pi forms are rational only at x = 0, +-1/2 and +-1 (Niven); at
+   +-1/2 the results (1/6, 1/3, 2/3) are not dyadic, so never midpoints. */
+static uint32_t asin_common32(posit32_t x, int is_acos, int pi_form)
+{
+  double xd;
+  dd y;
+
+  if (x.v == POSIT32_NAR_BITS)
+    return x.v;
+  xd = p32_to_double(x);
+  if (fabs(xd) > 1.0)
+    return POSIT32_NAR_BITS;
+  if (is_acos) {
+    if (xd == 1.0)
+      return POSIT32_ZERO_BITS;
+    if (xd == -1.0)
+      return pi_form ? POSIT32_ONE_BITS : round_dd32(DD_PI, NULL, NULL);
+    if (xd == 0.0 && pi_form)
+      return 0x38000000; /* 1/2 */
+    y = acos_dd(xd);
+  } else {
+    if (xd == 0.0)
+      return POSIT32_ZERO_BITS;
+    if (fabs(xd) == 1.0) {
+      uint32_t r = pi_form ? 0x38000000 : round_dd32(DD_PIO2, NULL, NULL);
+      return neg_if32(xd < 0, r);
+    }
+    y = asin_dd(xd);
+  }
+  if (pi_form)
+    y = dd_div(y, DD_PI);
+  return round_dd32(y, NULL, NULL);
+}
+
+posit32_t p32_asin(posit32_t x) { return mk32(asin_common32(x, 0, 0)); }
+posit32_t p32_asinpi(posit32_t x) { return mk32(asin_common32(x, 0, 1)); }
+posit32_t p32_acos(posit32_t x) { return mk32(asin_common32(x, 1, 0)); }
+posit32_t p32_acospi(posit32_t x) { return mk32(asin_common32(x, 1, 1)); }
+
+posit32_t p32_atan(posit32_t x)
+{
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  return mk32(round_dd32(ddx_atan(dd_d(p32_to_double(x))), NULL, NULL));
+}
+
+/* atanpi(+-1) = +-1/4 is a posit, found by rounding like any other.  */
+posit32_t p32_atanpi(posit32_t x)
+{
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  return mk32(round_dd32(dd_div(ddx_atan(dd_d(p32_to_double(x))), DD_PI),
+                         NULL, NULL));
+}
+
+/* sinh = (E + E / (E + 1)) / 2 with E = expm1(|x|): no cancellation.  */
+posit32_t p32_sinh(posit32_t x)
+{
+  double xd;
+  dd E;
+
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  xd = p32_to_double(x);
+  if (fabs(xd) > 84.0) /* sinh(84) > maxPos */
+    return mk32(neg_if32(xd < 0, POSIT32_MAXPOS_BITS));
+  E = ddx_expm1(dd_d(fabs(xd)));
+  E = dd_mul_d(dd_add(E, dd_div(E, dd_add(E, DD_ONE))), 0.5);
+  return mk32(neg_if32(xd < 0, round_dd32(E, NULL, NULL)));
+}
+
+posit32_t p32_cosh(posit32_t x)
+{
+  double xd;
+  dd E;
+
+  if (x.v == POSIT32_NAR_BITS)
+    return x;
+  if (x.v == POSIT32_ZERO_BITS)
+    return mk32(POSIT32_ONE_BITS);
+  xd = fabs(p32_to_double(x));
+  if (xd > 84.0)
+    return mk32(POSIT32_MAXPOS_BITS);
+  E = ddx_exp(dd_d(xd));
+  E = dd_mul_d(dd_add(E, dd_div(DD_ONE, E)), 0.5);
+  return mk32(round_dd32(E, NULL, NULL));
+}
+
+/* tanh = E / (E + 2) with E = expm1(2|x|).  */
+posit32_t p32_tanh(posit32_t x)
+{
+  double xd;
+  dd E;
+
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  xd = p32_to_double(x);
+  if (fabs(xd) > 40.0) /* 1 - tanh < 2^-115: rounds to 1 */
+    return mk32(neg_if32(xd < 0, POSIT32_ONE_BITS));
+  E = ddx_expm1(dd_d(2.0 * fabs(xd)));
+  E = dd_div(E, dd_add(E, dd_d(2.0)));
+  return mk32(neg_if32(xd < 0, round_dd32(E, NULL, NULL)));
+}
+
+/* asinh |x| = log1p(|x| + x^2 / (1 + sqrt(1 + x^2))).  */
+posit32_t p32_asinh(posit32_t x)
+{
+  double xd, a;
+  dd x2, t;
+
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  xd = p32_to_double(x);
+  a = fabs(xd);
+  x2 = two_prod(a, a);
+  t = dd_add(dd_d(a),
+             dd_div(x2, dd_add(DD_ONE, ddx_sqrt(dd_add(DD_ONE, x2)))));
+  return mk32(neg_if32(xd < 0, round_dd32(ddx_log1p(t), NULL, NULL)));
+}
+
+/* acosh x = log1p((x - 1) + sqrt((x - 1)(x + 1))).  */
+posit32_t p32_acosh(posit32_t x)
+{
+  double xd;
+  dd xm1, t;
+
+  if (x.v == POSIT32_NAR_BITS)
+    return x;
+  xd = p32_to_double(x);
+  if (xd < 1.0)
+    return mk32(POSIT32_NAR_BITS);
+  if (xd == 1.0)
+    return mk32(POSIT32_ZERO_BITS);
+  xm1 = two_sum(xd, -1.0);
+  t = dd_add(xm1, ddx_sqrt(dd_mul(xm1, two_sum(xd, 1.0))));
+  return mk32(round_dd32(ddx_log1p(t), NULL, NULL));
+}
+
+/* atanh |x| = log1p(2|x| / (1 - |x|)) / 2.  */
+posit32_t p32_atanh(posit32_t x)
+{
+  double xd, a;
+  dd t;
+
+  if (x.v == POSIT32_NAR_BITS || x.v == POSIT32_ZERO_BITS)
+    return x;
+  xd = p32_to_double(x);
+  a = fabs(xd);
+  if (a >= 1.0)
+    return mk32(POSIT32_NAR_BITS);
+  t = dd_div(dd_d(2.0 * a), two_sum(1.0, -a));
+  return mk32(neg_if32(xd < 0, round_dd32(dd_mul_d(ddx_log1p(t), 0.5),
+                                          NULL, NULL)));
+}
+
+/* ---------- posit32: 5.6 Elementary functions of two arguments ---------- */
+
+/* Exact.  If the scales differ by 16 or more, (b/a)^2 < 2^-30 and the
+   result lies strictly between |a| and |a| (1 + 2^-31), closer to |a| than
+   the next midpoint (at least 2^-29 away relatively): it rounds to |a|.
+   Otherwise it is rounded by exact comparison with midpoints: hypot > m
+   iff a^2 + b^2 > m^2.  */
+posit32_t p32_hypot(posit32_t a, posit32_t b)
+{
+  unpacked32 ua, ub;
+  sq_ctx c;
+  double ad, bd;
+
+  if (a.v == POSIT32_NAR_BITS || b.v == POSIT32_NAR_BITS)
+    return mk32(POSIT32_NAR_BITS);
+  if (a.v == POSIT32_ZERO_BITS || b.v == POSIT32_ZERO_BITS)
+    return p32_abs(mk32(a.v | b.v));
+  ua = decode32(a.v);
+  ub = decode32(b.v);
+  if (ua.scale - ub.scale >= 16)
+    return p32_abs(a);
+  if (ub.scale - ua.scale >= 16)
+    return p32_abs(b);
+  odd_form32(a.v, &c.x, &c.ex);
+  odd_form32(b.v, &c.y, &c.ey);
+  ad = p32_to_double(a);
+  bd = p32_to_double(b);
+  return mk32(walk32(guess32(sqrt(ad * ad + bd * bd)), cmp_hypot, &c));
+}
+
+typedef struct {
+  uint32_t a; /* |a|, a posit32 */
+  uint32_t b;
+} pow_ctx;
+
+/* Is |a|^b exactly m * 2^e (m odd)?  With |a| = A 2^ea (A odd) and
+   b = B 2^eb (B odd): for an integer b compare powers directly.  For
+   b = B / 2^j, |a|^b = m needs |a| to be a perfect 2^j-th power (B is odd),
+   so take j exact square roots first.  */
+static int pow_tie32(const void *ctx, uint64_t m, int e)
+{
+  const pow_ctx *p = ctx;
+  uint64_t A, B;
+  int ea, eb, bneg = (int)(p->b >> 31);
+  long long n;
+
+  odd_form32(p->a, &A, &ea);
+  odd_form32(p->b, &B, &eb);
+  if (eb >= 0) {
+    if (eb > 34)
+      return 0; /* |b| >= 2^35: never near a midpoint unless |a| = 1 */
+    n = (long long)(B << eb);
+  } else {
+    for (int j = -eb; j > 0; j--) {
+      uint64_t r;
+      if (ea % 2 != 0)
+        return 0;
+      r = isqrt64(A);
+      if (r * r != A)
+        return 0;
+      A = r;
+      ea /= 2;
+    }
+    n = (long long)B;
+  }
+  return int_pow_equals(A, ea, bneg ? -n : n, m, e);
+}
+
+/* b is an integer-valued posit.  Integers of magnitude 2^28 or more are
+   even.  */
+static int is_odd_integer32(uint32_t b)
+{
+  unpacked32 u = decode32(b);
+
+  if (u.scale < 0 || u.scale >= 28)
+    return 0;
+  return (int)((u.sig >> (31 - u.scale)) & 1);
+}
+
+/* pow follows the same Section 5.1 rules as p16_pow.  It is evaluated as
+   e^(b log|a|) in double-double; ties (such as 3^2 halfway between two
+   posits at large scales) are found by pow_tie32.  */
+posit32_t p32_pow(posit32_t a, posit32_t b)
+{
+  pow_ctx c;
+  int neg = 0;
+  double ad, bd;
+
+  if (a.v == POSIT32_NAR_BITS || b.v == POSIT32_NAR_BITS)
+    return mk32(POSIT32_NAR_BITS);
+  if (b.v == POSIT32_ZERO_BITS)
+    return mk32(a.v == POSIT32_ZERO_BITS ? POSIT32_NAR_BITS
+                                         : POSIT32_ONE_BITS);
+  if (a.v == POSIT32_ZERO_BITS)
+    return mk32((b.v >> 31) ? POSIT32_NAR_BITS : POSIT32_ZERO_BITS);
+  if (a.v >> 31) {
+    if (!is_integer32(b.v))
+      return mk32(POSIT32_NAR_BITS); /* complex */
+    neg = is_odd_integer32(b.v);
+  }
+  c.a = p32_abs(a).v;
+  c.b = b.v;
+  if (c.a == POSIT32_ONE_BITS)
+    return mk32(neg_if32(neg, POSIT32_ONE_BITS));
+  ad = p32_to_double(mk32(c.a));
+  bd = p32_to_double(b);
+  return mk32(neg_if32(neg, exp_round32(dd_mul_d(ddx_log(dd_d(ad)), bd),
+                                        pow_tie32, &c)));
+}
+
+/* As div_below16: y / x rounded as if slightly smaller in magnitude.  For
+   x > 0 and |y/x| < 2^-29, atan(r) = r (1 - d) with 0 < d < 2^-59.  A
+   quotient of two 28-bit significands that is not exactly a midpoint is
+   at least 2^-58 (relative) away from every midpoint, so rounding "r
+   minus a little" is correct.  */
+static uint32_t div_below32(uint32_t y, uint32_t x)
+{
+  unpacked32 uy = decode32(y), ux = decode32(x);
+  uint64_t num = (uint64_t)uy.sig << 32, q = num / ux.sig, sig;
+  int scale = uy.scale - ux.scale, sticky = (num % ux.sig) != 0;
+
+  if (q >> 32) {
+    sig = q << 30;
+  } else {
+    sig = q << 31;
+    scale--;
+  }
+  if (!sticky) {
+    if (sig == UINT64_C(1) << 62) {
+      scale--;
+      sig = UINT64_C(0x7FFFFFFFFFFFFFFF);
+    } else {
+      sig--;
+    }
+    sticky = 1;
+  }
+  return encode32(uy.sign ^ ux.sign, scale, sig, sticky);
+}
+
+/* Standard argument order: the angle of x + iy, in (-pi, pi].  atan2pi's
+   rational values (0, +-1/4, +-1/2, +-3/4, 1) are posits.  */
+static uint32_t atan2_common32(posit32_t x, posit32_t y, int pi_form)
+{
+  double xd, yd;
+  dd t;
+
+  if (x.v == POSIT32_NAR_BITS || y.v == POSIT32_NAR_BITS
+      || (x.v == POSIT32_ZERO_BITS && y.v == POSIT32_ZERO_BITS))
+    return POSIT32_NAR_BITS;
+  xd = p32_to_double(x);
+  yd = p32_to_double(y);
+  if (y.v == POSIT32_ZERO_BITS) {
+    if (xd > 0)
+      return POSIT32_ZERO_BITS;
+    return pi_form ? POSIT32_ONE_BITS : round_dd32(DD_PI, NULL, NULL);
+  }
+  if (x.v == POSIT32_ZERO_BITS) {
+    uint32_t r = pi_form ? 0x38000000 : round_dd32(DD_PIO2, NULL, NULL);
+    return neg_if32(yd < 0, r);
+  }
+  if (!pi_form && xd > 0
+      && decode32(y.v).scale - decode32(x.v).scale <= -30)
+    return div_below32(y.v, x.v);
+  t = ddx_atan(dd_div(dd_d(fabs(yd)), dd_d(fabs(xd))));
+  if (xd < 0)
+    t = dd_sub(DD_PI, t);
+  if (pi_form)
+    t = dd_div(t, DD_PI);
+  return neg_if32(yd < 0, round_dd32(t, NULL, NULL));
+}
+
+posit32_t p32_atan2(posit32_t x, posit32_t y)
+{
+  return mk32(atan2_common32(x, y, 0));
+}
+
+posit32_t p32_atan2pi(posit32_t x, posit32_t y)
+{
+  return mk32(atan2_common32(x, y, 1));
+}
+
+/* ---------- posit32: 5.7 Functions of three arguments ---------- */
+
+/* Exact: the product of three 28-bit significands, 84 bits, as two 64-bit
+   halves.  */
+posit32_t p32_fmm(posit32_t a, posit32_t b, posit32_t c)
+{
+  unpacked32 ua, ub, uc;
+  uint64_t ab, lo, hi, H, L, sig;
+  int top, sticky, scale;
+
+  if (a.v == POSIT32_NAR_BITS || b.v == POSIT32_NAR_BITS
+      || c.v == POSIT32_NAR_BITS)
+    return mk32(POSIT32_NAR_BITS);
+  if (a.v == POSIT32_ZERO_BITS || b.v == POSIT32_ZERO_BITS
+      || c.v == POSIT32_ZERO_BITS)
+    return mk32(POSIT32_ZERO_BITS);
+  ua = decode32(a.v);
+  ub = decode32(b.v);
+  uc = decode32(c.v);
+  ab = (uint64_t)(ua.sig >> 4) * (ub.sig >> 4); /* < 2^56 */
+  lo = (ab & UINT64_C(0xFFFFFFFF)) * (uc.sig >> 4); /* < 2^60 */
+  hi = (ab >> 32) * (uc.sig >> 4); /* < 2^52 */
+  L = lo + (hi << 32);
+  H = (hi >> 32) + (L < lo);
+  /* The product is H 2^64 + L, with value scale 2^-81.  */
+  if (H) {
+    top = 127 - clz64(H);
+  } else {
+    top = 63 - clz64(L);
+  }
+  if (top <= 62) {
+    sig = L << (62 - top);
+    sticky = 0;
+  } else {
+    int sh = top - 62; /* 1 .. 21 */
+    sig = (L >> sh) | (H << (64 - sh));
+    sticky = (L & ((UINT64_C(1) << sh) - 1)) != 0;
+  }
+  scale = ua.scale + ub.scale + uc.scale - 81 + top;
+  return mk32(encode32(ua.sign ^ ub.sign ^ uc.sign, scale, sig, sticky));
+}
+
+/* ---------- posit32: 5.8 Functions of one posit and one integer ---------- */
+
+typedef struct {
+  uint32_t x;
+  long long n;
+} xn_ctx;
+
+/* Is (1 + x)^n exactly m * 2^e?  1 + x is computed exactly when its odd
+   part fits in 63 bits; otherwise its odd part exceeds 2^34, and no power
+   of it equals a midpoint's odd part (below 2^30).  */
+static int compound_tie32(const void *ctx, uint64_t m, int e)
+{
+  const xn_ctx *c = ctx;
+  uint64_t X, base;
+  int ex, be;
+  long long num;
+  int xneg = (int)(c->x >> 31);
+
+  odd_form32(c->x, &X, &ex);
+  if (ex >= 0 && ex <= 34) {
+    num = 1 + (xneg ? -1 : 1) * (long long)(X << ex);
+    be = 0;
+  } else if (ex < 0 && ex >= -62) {
+    num = (long long)(UINT64_C(1) << -ex) + (xneg ? -1 : 1) * (long long)X;
+    be = ex;
+  } else {
+    return 0;
+  }
+  if (num == 0)
+    return 0;
+  base = (uint64_t)(num < 0 ? -num : num);
+  make_odd(&base, &be);
+  return int_pow_equals(base, be, c->n, m, e);
+}
+
+/* compound(x, n) = (1 + x)^n with the same rules as p16_compoundn,
+   evaluated as e^(n log|1 + x|).  */
+posit32_t p32_compoundn(posit32_t x, long long n)
+{
+  double xd;
+  int neg;
+  xn_ctx c;
+  dd l;
+
+  if (x.v == POSIT32_NAR_BITS)
+    return x;
+  if (n == 0)
+    return mk32(POSIT32_ONE_BITS);
+  if (x.v == negate_bits32(POSIT32_ONE_BITS)) /* x = -1: 0^n */
+    return mk32(n > 0 ? POSIT32_ZERO_BITS : POSIT32_NAR_BITS);
+  if (x.v == POSIT32_ZERO_BITS)
+    return mk32(POSIT32_ONE_BITS);
+  xd = p32_to_double(x);
+  neg = xd < -1.0 && (n % 2 != 0);
+  l = xd < -1.0 ? ddx_log(two_sum(-1.0, -xd)) : ddx_log1p(dd_d(xd));
+  c.x = x.v;
+  c.n = n;
+  return mk32(neg_if32(neg, exp_round32(dd_mul(l, dd_from_ll(n)),
+                                        compound_tie32, &c)));
+}
+
+/* x^(1/n) = m  <=>  m^n = |x|.  */
+static int rootn_tie32(const void *ctx, uint64_t m, int e)
+{
+  const xn_ctx *c = ctx;
+  uint64_t X;
+  int ex;
+
+  odd_form32(c->x, &X, &ex);
+  return int_pow_equals(m, e, c->n, X, ex);
+}
+
+posit32_t p32_rootn(posit32_t x, long long n)
+{
+  int neg;
+  xn_ctx c;
+
+  if (x.v == POSIT32_NAR_BITS || n == 0)
+    return mk32(POSIT32_NAR_BITS);
+  if (x.v == POSIT32_ZERO_BITS)
+    return mk32(n > 0 ? POSIT32_ZERO_BITS : POSIT32_NAR_BITS);
+  neg = (int)(x.v >> 31);
+  if (neg && n % 2 == 0)
+    return mk32(POSIT32_NAR_BITS);
+  c.x = p32_abs(x).v;
+  c.n = n;
+  if (c.x == POSIT32_ONE_BITS)
+    return mk32(neg_if32(neg, POSIT32_ONE_BITS));
+  return mk32(neg_if32(neg, exp_round32(
+      dd_div(ddx_log(dd_d(p32_to_double(mk32(c.x)))), dd_from_ll(n)),
+      rootn_tie32, &c)));
 }

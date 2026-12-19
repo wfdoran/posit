@@ -10,7 +10,10 @@ infinities, no signed zero, and no overflow or underflow: results saturate at
 
 ## Status
 
-This is an early, partial implementation. Implemented so far:
+Two precisions are implemented: posit16 (`posit16_t`, `p16_` functions)
+and posit32 (`posit32_t`, `p32_` functions). Every `p16_` function in the
+table below has a `p32_` counterpart with the same semantics. Differences
+are described in [posit32](#posit32).
 
 | Function | Standard name | Notes |
 |---|---|---|
@@ -56,27 +59,29 @@ This is an early, partial implementation. Implemented so far:
 | `p16_from_double(x)` | conversion from `double` (§6.5) | correctly rounded |
 | `p16_to_long_double(a)` | conversion to `long double` (§6.5) | exact |
 | `p16_from_long_double(x)` | conversion from `long double` (§6.5) | correctly rounded |
+| `p16_to_p32(a)` | `p16To32` (§6.1) | exact |
+| `p32_to_p16(a)` | `p32To16` (§6.1) | correctly rounded |
 
-Every function and conversion that the 2022 standard requires for a single
-precision is implemented. Conversions between precisions (§6.1) are only
-required once a second precision exists. Planned work outside the
-standard is listed in [TODO.md](TODO.md).
+Every function and conversion that the 2022 standard requires for these
+two precisions is implemented. Planned work outside the standard is listed
+in [TODO.md](TODO.md).
 
 Deviations from the 2022 standard in the implemented functions: none. The
 choices the standard leaves open are listed under
 [Float and double conversions](#float-and-double-conversions).
 
-## posit16 format
+## Formats
 
-| Property | Value |
-|---|---|
-| Precision n | 16 bits |
-| Exponent bits es | 2 |
-| Fraction bits | 0 to 11 |
-| minPos | 2⁻⁵⁶ ≈ 1.4 × 10⁻¹⁷ (`0x0001`) |
-| maxPos | 2⁵⁶ ≈ 7.2 × 10¹⁶ (`0x7FFF`) |
-| One | `0x4000` |
-| NaR | `0x8000` |
+| Property | posit16 | posit32 |
+|---|---|---|
+| Precision n | 16 bits | 32 bits |
+| Exponent bits es | 2 | 2 |
+| Fraction bits | 0 to 11 | 0 to 27 |
+| minPos | 2⁻⁵⁶ ≈ 1.4 × 10⁻¹⁷ (`0x0001`) | 2⁻¹²⁰ ≈ 7.5 × 10⁻³⁷ (`0x00000001`) |
+| maxPos | 2⁵⁶ ≈ 7.2 × 10¹⁶ (`0x7FFF`) | 2¹²⁰ ≈ 1.3 × 10³⁶ (`0x7FFFFFFF`) |
+| One | `0x4000` | `0x40000000` |
+| NaR | `0x8000` | `0x80000000` |
+| Quire | 256 bits (`quire16_t`) | 512 bits (`quire32_t`) |
 
 ## Usage
 
@@ -101,6 +106,42 @@ comes in two forms:
 - The matching `*_BITS` constants are integer constant expressions, for
   static initializers, `switch` labels and comparisons with `.v`.
 
+The posit32 names follow the same pattern: `posit32_t`, `POSIT32_ONE`,
+`POSIT32_NAR_BITS`, `quire32_t`, `QUIRE32_ZERO` and so on.
+
+## posit32
+
+Each `p32_` function behaves like its `p16_` counterpart: same Section
+5.1 rules for NaR, same saturation, same argument order (`p32_atan2(x,
+y)` is C's `atan2(y, x)`), same string syntax and the same integer
+conversion rules. The differences:
+
+- **`p32_to_float` rounds.** A posit32 has up to 28 significant bits and a
+  `float` has 24, so this conversion rounds, per the floating-point
+  rounding mode in use, as §6.5 says. It may raise the inexact exception.
+  It never overflows or underflows, since every posit32 is within the
+  normal `float` range. `p32_to_double` and `p32_to_long_double` are
+  exact.
+- **Strings.** No posit32 needs more than 10 significant digits, §6.3's
+  number. So the output is at most 16 characters: a sign, 10 digits, a
+  point and a four-character exponent such as `e-35`. `POSIT32_STR_MAX`
+  is 17. Fixed notation is used in the same range as
+  for posit16, so maxPos prints as `1e+36` and minPos as `8e-37`.
+- **Integer conversions.** A posit32 can round to an integer of 2⁶⁴ or
+  more, which is out of range for every type and gives the MSB pattern.
+  Every integer up to pIntMax = 2²³ is a posit32. Larger integers round
+  per §4.1, so `p32_from_i32(16777217)` is 16777216.
+- **Quire.** `quire32_t` is a 512-bit 2's complement integer times 2⁻²⁴⁰
+  (minPos²), as eight `uint64_t` limbs, least significant first. 1.0 is
+  bit 240. It has the same 31 carry-guard bits, so it holds at least
+  2³¹ − 1 products of maxPos with itself before it can overflow. NaR is
+  again the sign bit alone, which makes an exact result of −2²⁷¹ NaR too.
+- **Elementary functions** are computed differently, because the posit16
+  method does not scale. See [Elementary functions](#elementary-functions).
+- **Conversions between precisions.** `p16_to_p32` appends 16 zero bits,
+  which §6.1 says is exact. `p32_to_p16` rounds per §4.1, saturating at
+  the posit16 minPos and maxPos.
+
 ## Float and double conversions
 
 Section 6.5 of the standard covers conversions between posits and IEEE 754
@@ -110,9 +151,9 @@ open, and this library settles them as follows.
 - **Exactness.** Every posit16 value (at most 12 significant bits, scale
   within ±56) is exactly representable as a `float` and as a `double`. So
   `p16_to_float` and `p16_to_double` never round, and the standard's "per
-  the float rounding mode in use" never applies. Wider posit formats will
-  need a decision here; posit32 has up to 28 significant bits, which do not
-  fit in a `float`.
+  the float rounding mode in use" never applies. posit32 has up to 28
+  significant bits, which do not fit in a `float`, so `p32_to_float` does
+  round in the current mode (see [posit32](#posit32)).
 - **Which NaN.** The standard says NaR converts to "quiet NaN" but not which
   one. This library returns the positive quiet NaN with an all-zero payload
   (`0x7FC00000` for float, `0x7FF8000000000000` for double).
@@ -264,7 +305,64 @@ The results are correct as long as the C math library is accurate to
 within 2⁻⁴¹ relative, about 2,000 ulps; mainstream libraries are within a
 few ulps. `make test` checks every result on your platform, in all four
 IEEE rounding modes. Do not build `posit.c` with `-ffast-math`, which
-breaks the NaN and infinity handling.
+breaks the NaN and infinity handling, and the double-double arithmetic
+the posit32 functions rely on.
+
+### posit32
+
+Neither part of the posit16 method carries over. A `double` has only
+about 24 bits more than a posit32 midpoint needs, so rounding a `double`
+result would go wrong for thousands of inputs per function. Finding them
+all takes a scan of 2³² inputs per function, and for `pow` and `atan2`,
+2⁶⁴ input pairs. Instead:
+
+- **sqrt, rsqrt, hypot and fmm are exact.** `sqrt` uses an integer
+  square root with remainder. `fmm` multiplies three 28-bit significands
+  exactly. `rsqrt` and `hypot` start from a `double` estimate and pick
+  the result by comparing exactly with the neighbouring midpoints: for
+  `hypot`, a² + b² against m², in integer arithmetic.
+- **Everything else is evaluated in double-double arithmetic**, about 106
+  bits, with relative error estimated below 2⁻⁹⁵:
+  - `exp` is reduced by multiples of ln 2, split into three parts so the
+    reduction loses nothing, then summed as a Taylor series.
+  - `log` is one Newton step from the C library's `log`, with a series
+    near 1 to keep the relative error small.
+  - `sin`, `cos` and `tan` use a Payne–Hanek reduction with 320 bits of
+    2/π, so huge arguments such as 2¹⁰⁰ are reduced exactly.
+  - `atan` is one Newton step from the C library's `atan`. `asin`, `acos`
+    and `atan2` are built from it.
+  - The hyperbolic functions and their inverses use `expm1` and `log1p`
+    forms that avoid cancellation.
+- **One exact comparison per result.** The result is compared exactly
+  with the nearest posit32 rounding midpoints. If it is closer than 2⁻⁸⁰
+  (relative) to one, the function decides exactly whether the true value
+  is that midpoint:
+  - `pow` checks whether a^b equals the midpoint in integer arithmetic,
+    including fractional exponents b = B/2ʲ, by taking exact square
+    roots. 3² = 9, for one, is exact, and some such powers land exactly on
+    a midpoint.
+  - `compoundn` and `rootn` use the same integer test as their posit16
+    versions.
+  - Inputs where a function has an exact rational result are handled
+    before any approximation. `exp2` and `exp2m1` at integers are
+    computed exactly: 2⁻¹¹⁸ and 2²⁴ − 1 are midpoints. So are `exp10` and
+    `exp10m1` at integers up to 19 (10⁷ − 1 is a midpoint), the zeros,
+    ones and poles of `sinpi`, `cospi` and `tanpi`, and the special
+    values of the inverse functions.
+  - Everywhere else the exact result is transcendental, so it is never a
+    midpoint. It could still lie within 2⁻⁸⁰ of one without being on it.
+    That is not ruled out by proof, but random inputs would hit such a
+    case about once in 2⁵¹.
+
+So the posit32 elementary functions are correctly rounded except
+possibly at inputs whose exact result lies within 2⁻⁸⁰ of a midpoint
+without being on it. Unlike posit16, this is not verified exhaustively.
+`make test` checks the results against MPFR on about 100,000 inputs per
+function. These include every input within 2⁻⁵⁰ of a midpoint found by
+scanning all 2³² posits; see [Building and testing](#building-and-testing).
+The posit32 functions need the C library only for starting values, so its
+accuracy matters far less than for posit16. The results do not depend on
+the rounding mode.
 
 ## Functions of two and three arguments
 
@@ -316,6 +414,9 @@ How they are computed:
 
 ## Quire
 
+This section describes `quire16_t`; `quire32_t` is the same at twice the
+size (see [posit32](#posit32)).
+
 The quire (§3.4, §5.11) is a 256-bit fixed-point accumulator. It holds
 sums of posit16 values and of products of two posit16 values exactly, so a
 dot product or a sum can be rounded once at the end with `p16_qtop`.
@@ -347,10 +448,12 @@ posit16_t dot = p16_qtop(q);  /* x . y, rounded once */
 
 ```sh
 make                  # builds libposit.a
-make test             # runs the unit tests (under a minute)
-make test-exhaustive  # all 2^32 operand pairs per operation, comparison
-                      # and single quire operation, all 2^32 floats and
-                      # all 32-bit integers (about an hour)
+make test             # runs the posit16 and posit32 unit tests
+make test16           # posit16 only (under a minute)
+make test32           # posit32 only (under a minute)
+make test-exhaustive  # posit16: all 2^32 operand pairs per operation,
+                      # comparison and single quire operation, all 2^32
+                      # floats and all 32-bit integers (about an hour)
 make clean
 ```
 
@@ -363,6 +466,11 @@ make gen-elementary   # regenerates posit16_elementary.inc,
                       # test/elementary_pairs.inc and
                       # test/elementary_expected.inc (also needs a C
                       # compiler; a few minutes)
+make check-elementary32  # the same check for posit32
+make gen-elementary32    # regenerates test/elementary32_inputs.inc and
+                         # test/elementary32_expected.inc (needs a C
+                         # compiler; about an hour on 12 cores, for the
+                         # scan of all 2^32 posits per function)
 ```
 
 `make test` checks the results against an independent reference implementation
@@ -432,6 +540,55 @@ with the standard's Section 4.1 algorithm. It covers:
 
 `test/test_posit N` uses `N` random cases instead of 1,000,000.
 
+`make test32` runs `test/test_posit32`. posit32 is too large to test
+exhaustively, so it uses random and structured inputs (`test/test_posit32
+N` sets the number of random cases; 1,000,000 by default). Its reference
+does not use posit.c:
+
+- It decodes posits with the standard's §3.3 formula, applied directly to
+  the raw bits, negative posits included, into exact dyadic rationals.
+- It computes exact results with a small bignum: sums, products,
+  quotients with a sticky bit, three-way products, quire contents,
+  decimal values and integers.
+- It rounds them by exact comparison with posit values and with the
+  33-bit midpoint posits. That is the §4.1 algorithm.
+
+It covers:
+
+- arithmetic: special pairs, 1,000,000 random pairs per operation and
+  pairs with nearby scales (cancellation and carries);
+- the basic functions and comparisons: special values, every posit near
+  the multiples of 1/8 up to 512, and random posits;
+- `p16_to_p32` on all 65,536 posit16 values; `p32_to_p16` on random
+  posit32 values and at and next to every posit16 midpoint;
+- `float`, `double` and `long double` conversions at, and one ulp either
+  side of, random posits and midpoints, specials and random values;
+  `p32_to_float` in all four rounding modes, including an exact tie;
+- integer conversions: every 8-bit and 16-bit integer, integers at and
+  next to integer posits and midpoints, range ends, random values;
+- decimal strings: round trips, the shortest-output rule (no decimal with
+  one digit fewer converts back), exact parsing at and next to midpoints,
+  syntax;
+- the quire against a 544-bit reference, including random sequences that
+  reach overflow;
+- `sqrt`, `rsqrt` and `hypot` against exact integer comparisons, and
+  `fmm` against the exact product;
+- the §5.5–5.8 functions against MPFR hashes, in all four rounding modes.
+  The inputs are:
+  - structured: values near 0, ±1, ±2, minPos, maxPos and NaR; powers of
+    2 and 10; small integers and fractions; multiples of π/2 up to huge
+    arguments; domain edges and saturation thresholds;
+  - every known exact tie for `pow` and `compoundn` with small bases, and
+    the integer ties of `exp2`, `exp2m1` and `exp10m1`;
+  - hard cases: for each one-argument function, the 1,024 inputs whose
+    exact results lie closest to a midpoint, from a scan of all 2³²
+    posits. Each lies within 2⁻⁵⁰ of a midpoint, closer than a double
+    can resolve. For pow, atan2, atan2pi, compoundn and rootn, the hard
+    cases come from 2²⁶–2²⁷ random inputs each;
+  - random inputs: 65,536 per one-argument function, 131,072 pairs for
+    each two-argument function, 131,072 triples for `fmm` and 65,536
+    (x, n) pairs for `compoundn` and `rootn`.
+
 ## Implementation notes
 
 Each operation decodes its operands into sign, scale and an integer
@@ -445,6 +602,12 @@ floating-point arithmetic, and the float and double conversions work on
 bit patterns. The quire functions work in 256-bit integer arithmetic. Only the
 elementary functions, `pow`, `atan2`, `atan2pi`, `compoundn` and `rootn`
 use floating point (see above).
+
+The posit32 code mirrors the posit16 code function by function: the
+decoded significand still fits in 32 bits, and `encode32` rounds a 63-bit
+significand exactly as `encode16` does. For posit32, `sqrt` and `fmm` use
+no floating point at all, and `rsqrt` and `hypot` use it only for a
+starting guess.
 
 ## References
 

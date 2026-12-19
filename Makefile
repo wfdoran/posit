@@ -5,8 +5,10 @@ AR      ?= ar
 LIB      = libposit.a
 OBJS     = posit.o
 TEST_BIN = test/test_posit
+TEST32_BIN = test/test_posit32
 
-.PHONY: all test test-exhaustive check-elementary gen-elementary clean
+.PHONY: all test test16 test32 test-exhaustive check-elementary \
+        gen-elementary check-elementary32 gen-elementary32 clean
 
 all: $(LIB)
 
@@ -20,8 +22,17 @@ $(TEST_BIN): test/test_posit.c test/elementary_expected.inc \
             test/elementary_pairs.inc $(LIB) posit.h
 	$(CC) $(CFLAGS) -I. -o $@ test/test_posit.c $(LIB) -lm
 
-test: $(TEST_BIN)
+$(TEST32_BIN): test/test_posit32.c test/elementary32_expected.inc \
+              test/elementary32_inputs.inc $(LIB) posit.h
+	$(CC) $(CFLAGS) -I. -o $@ test/test_posit32.c $(LIB) -lm
+
+test: test16 test32
+
+test16: $(TEST_BIN)
 	./$(TEST_BIN)
+
+test32: $(TEST32_BIN)
+	./$(TEST32_BIN)
 
 # Checks all 2^32 operand pairs for each arithmetic operation, for the
 # comparisons and for single quire operations, all 2^32 floats and all
@@ -41,5 +52,16 @@ check-elementary: $(TEST_BIN)
 gen-elementary:
 	python3 tools/gen_elementary.py --generate
 
+# The same for posit32: compares the results of every Section 5.5-5.8
+# function on the posit32 test inputs with MPFR.
+check-elementary32: $(TEST32_BIN)
+	python3 tools/gen_elementary32.py --check ./$(TEST32_BIN)
+
+# Regenerates test/elementary32_inputs.inc and
+# test/elementary32_expected.inc.  Scans every posit32 for hard inputs
+# with tools/scan_hard32.c first (long; add --no-scan to skip the scan).
+gen-elementary32:
+	python3 tools/gen_elementary32.py --generate
+
 clean:
-	rm -f $(OBJS) $(LIB) $(TEST_BIN)
+	rm -f $(OBJS) $(LIB) $(TEST_BIN) $(TEST32_BIN)
