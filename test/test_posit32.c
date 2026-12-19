@@ -750,12 +750,13 @@ static void test_basic(long n)
 
 static void test_precision(long n)
 {
-  section("Section 6.1 p16_to_p32 and p32_to_p16");
+  section("Section 6.1 conversions between posit16 and posit32");
   for (uint32_t b = 0; b < 0x10000; b++) {
     posit16_t p = { .v = (uint16_t)b };
     uint32_t q = p16_to_p32(p).v;
     expect_u("p16_to_p32", b, 0, q, b << 16);
     expect_u("p32_to_p16 round trip", b, 0, p32_to_p16(PB(q)).v, b);
+    expect_u("p32_from_p16", b, 0, p32_from_p16(p).v, q);
     /* The value is unchanged.  */
     checks++;
     if (b != 0x8000 && ref_double(q, 32) != p16_to_double(p)) {
@@ -769,6 +770,7 @@ static void test_precision(long n)
     uint32_t a = random_posit();
     uint32_t want = a == NAR ? 0x8000 : p16_from_double(ref_double(a, 32)).v;
     expect_u("p32_to_p16", a, 0, p32_to_p16(PB(a)).v, want);
+    expect_u("p16_from_p32", a, 0, p16_from_p32(PB(a)).v, want);
   }
   /* Exactly at, and next to, every posit16 midpoint.  */
   for (uint32_t b = 0; b < 0x10000; b++) {
@@ -778,6 +780,7 @@ static void test_precision(long n)
       uint32_t want = a == NAR ? 0x8000
                                : p16_from_double(ref_double(a, 32)).v;
       expect_u("p32_to_p16", a, 0, p32_to_p16(PB(a)).v, want);
+      expect_u("p16_from_p32", a, 0, p16_from_p32(PB(a)).v, want);
     }
   }
 }

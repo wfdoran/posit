@@ -2574,6 +2574,16 @@ posit16_t p32_to_p16(posit32_t a)
   return c;
 }
 
+posit32_t p32_from_p16(posit16_t a)
+{
+  return p16_to_p32(a);
+}
+
+posit16_t p16_from_p32(posit32_t a)
+{
+  return p32_to_p16(a);
+}
+
 /* ---------- posit32: conversions to and from float and double ---------- */
 
 double p32_to_double(posit32_t a)

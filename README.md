@@ -61,6 +61,8 @@ are described in [posit32](#posit32).
 | `p16_from_long_double(x)` | conversion from `long double` (§6.5) | correctly rounded |
 | `p16_to_p32(a)` | `p16To32` (§6.1) | exact |
 | `p32_to_p16(a)` | `p32To16` (§6.1) | correctly rounded |
+| `p32_from_p16(a)` | same as `p16_to_p32` | exact |
+| `p16_from_p32(a)` | same as `p32_to_p16` | correctly rounded |
 
 Every function and conversion that the 2022 standard requires for these
 two precisions is implemented. Planned work outside the standard is listed

@@ -386,9 +386,13 @@ quire32_t p32_qmulsub(quire32_t q, posit32_t a, posit32_t b);
 posit32_t p32_qtop(quire32_t q);
 
 /* 6.1 Conversions between precisions.  p16_to_p32 is exact (it appends
-   16 zero bits); p32_to_p16 rounds per Section 4.1.  */
+   16 zero bits); p32_to_p16 rounds per Section 4.1.  p32_from_p16 and
+   p16_from_p32 are the same conversions, named for the result type to
+   match p16_from_double and the like.  */
 posit32_t p16_to_p32(posit16_t a);
 posit16_t p32_to_p16(posit32_t a);
+posit32_t p32_from_p16(posit16_t a);
+posit16_t p16_from_p32(posit32_t a);
 
 /* 6.3 Conversion to/from string.  Same conventions and syntax as
    p16_to_str and p16_from_str.  No posit32 needs more than 10 significant
