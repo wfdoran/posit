@@ -7,3 +7,4 @@ demos/demo2
 test/test_posit32
 tools/__pycache__/
 tools/scan_hard32
+test/test_posit8

@@ -3,6 +3,8 @@
    posit16: n = 16, es = 2.  minPos = 2^-56, maxPos = 2^56.
    posit32: n = 32, es = 2.  minPos = 2^-120, maxPos = 2^120 (from the
    "posit32" banner below on).
+   posit8:  n = 8, es = 2.  minPos = 2^-24, maxPos = 2^24 (from the
+   "posit8" banner below on).
 
    Every operation follows the same plan:
      1. Handle the exception values (0 and NaR).
@@ -4444,4 +4446,1178 @@ posit32_t p32_rootn(posit32_t x, long long n)
   return mk32(neg_if32(neg, exp_round32(
       dd_div(ddx_log(dd_d(p32_to_double(mk32(c.x)))), dd_from_ll(n)),
       rootn_tie32, &c)));
+}
+
+/* ======================================================================
+
+   posit8: n = 8, es = 2.  minPos = 2^-24, maxPos = 2^24.
+
+   The posit8 code follows the posit16 code function by function.  A
+   posit8 with 8 zero bits appended is a posit16 with the same value
+   (Section 6.1), so decoding reuses decode16; encode8 rounds a 63-bit
+   significand to 7 bits exactly as encode16 rounds to 15.  The elementary
+   functions use the same double kernels as posit16, with their own table
+   of hard inputs (posit8_elementary.inc), and every result of every
+   function is verified exhaustively by test/test_posit8.c.
+
+   ====================================================================== */
+
+#define SCALE8_MAX 24 /* maxPos = 2^24 */
+#define SCALE8_MIN (-24) /* minPos = 2^-24 */
+
+static uint8_t negate_bits8(uint8_t p)
+{
+  return (uint8_t)(0u - p);
+}
+
+static posit8_t mk8(uint8_t v)
+{
+  posit8_t c;
+  c.v = v;
+  return c;
+}
+
+/* p must not be zero or NaR.  */
+static unpacked16 decode8(uint8_t p)
+{
+  return decode16((uint16_t)(p << 8));
+}
+
+/* As encode16: round and encode the positive value 2^scale * sig / 2^62,
+   2^62 <= sig < 2^63, plus a little if sticky.  */
+static uint8_t encode8(int sign, int scale, uint64_t sig, int sticky)
+{
+  uint8_t p;
+
+  if (scale >= SCALE8_MAX) {
+    p = POSIT8_MAXPOS_BITS;
+  } else if (scale < SCALE8_MIN) {
+    p = POSIT8_MINPOS_BITS;
+  } else {
+    int r = scale >= 0 ? scale / 4 : -((3 - scale) / 4);
+    int e = scale - 4 * r;
+    int len; /* regime length including terminator, <= 7 here */
+    uint64_t regime, frac, str;
+    int guard;
+
+    if (r >= 0) {
+      len = r + 2;
+      regime = ((UINT64_C(1) << (r + 1)) - 1) << 1;
+    } else {
+      len = 1 - r;
+      regime = 1;
+    }
+    frac = sig & ((UINT64_C(1) << 62) - 1);
+    str = regime << (64 - len);
+    str |= (uint64_t)e << (62 - len);
+    str |= frac >> len;
+    sticky |= (frac & ((UINT64_C(1) << len) - 1)) != 0;
+
+    /* Keep 7 bits, round to nearest, ties to an even encoding.  */
+    p = (uint8_t)(str >> 57);
+    guard = (int)((str >> 56) & 1);
+    sticky |= (str & ((UINT64_C(1) << 56) - 1)) != 0;
+    if (guard && (sticky || (p & 1)))
+      p++;
+  }
+  return sign ? negate_bits8(p) : p;
+}
+
+/* ---------- posit8: 5.2 Basic functions ---------- */
+
+posit8_t p8_neg(posit8_t x)
+{
+  return mk8(negate_bits8(x.v));
+}
+
+posit8_t p8_abs(posit8_t x)
+{
+  return mk8((x.v & 0x80) ? negate_bits8(x.v) : x.v);
+}
+
+posit8_t p8_sign(posit8_t x)
+{
+  if (x.v == POSIT8_NAR_BITS || x.v == POSIT8_ZERO_BITS)
+    return x;
+  return mk8((x.v & 0x80) ? negate_bits8(POSIT8_ONE_BITS) : POSIT8_ONE_BITS);
+}
+
+/* As round_int16.  Every posit8 with |x| >= 8 is an integer (at most 3
+   fraction bits), and every integer up to 16 is a posit8, so the result
+   is exact.  */
+static uint8_t round_int8(uint8_t x, enum round_int_mode mode)
+{
+  unpacked16 u;
+  uint32_t n;
+  int up, top;
+
+  if (x == POSIT8_NAR_BITS || x == POSIT8_ZERO_BITS)
+    return x;
+  u = decode8(x);
+  if (u.scale >= 3)
+    return x;
+  if (u.scale < 0) {
+    int above_half = u.scale == -1 && u.sig != UINT32_C(0x80000000);
+    n = 0;
+    if (mode == RI_NEAREST)
+      up = above_half;
+    else
+      up = (mode == RI_CEIL) != u.sign;
+  } else {
+    int shift = 31 - u.scale; /* 29..31 */
+    uint32_t rem = u.sig & ((UINT32_C(1) << shift) - 1);
+    uint32_t half = UINT32_C(1) << (shift - 1);
+
+    n = u.sig >> shift;
+    if (rem == 0)
+      return x;
+    if (mode == RI_NEAREST)
+      up = rem > half || (rem == half && (n & 1));
+    else
+      up = (mode == RI_CEIL) != u.sign;
+  }
+  n += (uint32_t)up;
+  if (n == 0)
+    return POSIT8_ZERO_BITS;
+  top = 31 - clz32(n);
+  return encode8(u.sign, top, (uint64_t)n << (62 - top), 0);
+}
+
+posit8_t p8_nearest(posit8_t x) { return mk8(round_int8(x.v, RI_NEAREST)); }
+posit8_t p8_ceil(posit8_t x) { return mk8(round_int8(x.v, RI_CEIL)); }
+posit8_t p8_floor(posit8_t x) { return mk8(round_int8(x.v, RI_FLOOR)); }
+
+posit8_t p8_next(posit8_t x)
+{
+  return mk8((uint8_t)(x.v + 1u));
+}
+
+posit8_t p8_prior(posit8_t x)
+{
+  return mk8((uint8_t)(x.v - 1u));
+}
+
+/* ---------- posit8: 5.3 Comparison functions ---------- */
+
+static unsigned order_key8(posit8_t x)
+{
+  return (unsigned)(x.v ^ 0x80u);
+}
+
+bool p8_cmpeq(posit8_t a, posit8_t b) { return a.v == b.v; }
+bool p8_cmpneq(posit8_t a, posit8_t b) { return a.v != b.v; }
+bool p8_cmpgt(posit8_t a, posit8_t b) { return order_key8(a) > order_key8(b); }
+bool p8_cmpge(posit8_t a, posit8_t b) { return order_key8(a) >= order_key8(b); }
+bool p8_cmplt(posit8_t a, posit8_t b) { return order_key8(a) < order_key8(b); }
+bool p8_cmple(posit8_t a, posit8_t b) { return order_key8(a) <= order_key8(b); }
+
+/* ---------- posit8: 5.4 Arithmetic functions ---------- */
+
+/* As add_bits16.  */
+static uint8_t add_bits8(uint8_t a, uint8_t b)
+{
+  unpacked16 ua, ub, big, small;
+  uint64_t mb, ms, sig;
+  int d, scale, sticky = 0;
+
+  if (a == POSIT8_NAR_BITS || b == POSIT8_NAR_BITS)
+    return POSIT8_NAR_BITS;
+  if (a == POSIT8_ZERO_BITS)
+    return b;
+  if (b == POSIT8_ZERO_BITS)
+    return a;
+  ua = decode8(a);
+  ub = decode8(b);
+  if (ua.scale > ub.scale || (ua.scale == ub.scale && ua.sig >= ub.sig)) {
+    big = ua;
+    small = ub;
+  } else {
+    big = ub;
+    small = ua;
+  }
+  mb = (uint64_t)big.sig << 30;
+  ms = (uint64_t)small.sig << 30;
+  d = big.scale - small.scale; /* 0 <= d <= 48 */
+  if (d >= 62) {
+    ms = 0;
+    sticky = 1;
+  } else if (d > 0) {
+    sticky = (ms & ((UINT64_C(1) << d) - 1)) != 0;
+    ms >>= d;
+  }
+  scale = big.scale;
+  if (big.sign == small.sign) {
+    sig = mb + ms;
+    if (sig >> 62)
+      scale++;
+    else
+      sig <<= 1;
+  } else {
+    int top;
+
+    sig = mb - ms;
+    if (sticky)
+      sig -= 1;
+    if (sig == 0)
+      return POSIT8_ZERO_BITS;
+    top = 63 - clz64(sig);
+    scale += top - 61;
+    sig <<= 62 - top;
+  }
+  return encode8(big.sign, scale, sig, sticky);
+}
+
+posit8_t p8_add(posit8_t a, posit8_t b)
+{
+  return mk8(add_bits8(a.v, b.v));
+}
+
+posit8_t p8_sub(posit8_t a, posit8_t b)
+{
+  return mk8(add_bits8(a.v, negate_bits8(b.v)));
+}
+
+posit8_t p8_mul(posit8_t a, posit8_t b)
+{
+  unpacked16 ua, ub;
+  uint64_t prod;
+  int scale, sticky = 0;
+
+  if (a.v == POSIT8_NAR_BITS || b.v == POSIT8_NAR_BITS)
+    return POSIT8_NAR;
+  if (a.v == POSIT8_ZERO_BITS || b.v == POSIT8_ZERO_BITS)
+    return POSIT8_ZERO;
+  ua = decode8(a.v);
+  ub = decode8(b.v);
+  prod = (uint64_t)ua.sig * ub.sig;
+  scale = ua.scale + ub.scale;
+  if (prod >> 63) {
+    sticky = (int)(prod & 1);
+    prod >>= 1;
+    scale++;
+  }
+  return mk8(encode8(ua.sign ^ ub.sign, scale, prod, sticky));
+}
+
+posit8_t p8_div(posit8_t a, posit8_t b)
+{
+  unpacked16 ua, ub;
+  uint64_t num, q, sig;
+  int scale;
+
+  if (a.v == POSIT8_NAR_BITS || b.v == POSIT8_NAR_BITS
+      || b.v == POSIT8_ZERO_BITS)
+    return POSIT8_NAR;
+  if (a.v == POSIT8_ZERO_BITS)
+    return POSIT8_ZERO;
+  ua = decode8(a.v);
+  ub = decode8(b.v);
+  num = (uint64_t)ua.sig << 32;
+  q = num / ub.sig;
+  scale = ua.scale - ub.scale;
+  if (q >> 32) {
+    sig = q << 30;
+  } else {
+    sig = q << 31;
+    scale--;
+  }
+  return mk8(encode8(ua.sign ^ ub.sign, scale, sig, (num % ub.sig) != 0));
+}
+
+/* ---------- posit8: 5.5 Elementary functions ----------
+
+   As for posit16: the double kernels above, rounded to posit8, except for
+   the inputs in posit8_elementary.inc whose exact results lie within 2^-40
+   of a posit8 rounding midpoint (tools/gen_elementary8.py, which evaluates
+   every input with MPFR).  */
+
+#include "posit8_elementary.inc"
+
+static int hard_lookup8(const uint8_t (*tab)[2], int n, uint8_t x,
+                        uint8_t *result)
+{
+  for (int i = 0; i < n; i++)
+    if (tab[i][0] == x) {
+      *result = tab[i][1];
+      return 1;
+    }
+  return 0;
+}
+
+static uint8_t round_double8(double y)
+{
+  if (isinf(y))
+    return y > 0 ? POSIT8_MAXPOS_BITS : negate_bits8(POSIT8_MAXPOS_BITS);
+  return p8_from_double(y).v;
+}
+
+static uint8_t elem8(uint8_t x, const uint8_t (*hard)[2], int nhard,
+                     double (*kernel)(double))
+{
+  uint8_t r;
+
+  if (x == POSIT8_NAR_BITS)
+    return POSIT8_NAR_BITS;
+  if (hard_lookup8(hard, nhard, x, &r))
+    return r;
+  return round_double8(kernel(p8_to_double(mk8(x))));
+}
+
+#define ELEM8(name, NAME)                                                   \
+  posit8_t p8_##name(posit8_t x)                                            \
+  {                                                                         \
+    return mk8(elem8(x.v, hard8_##name, HARD8_##NAME##_N, k_##name));       \
+  }
+
+ELEM8(sqrt, SQRT)
+ELEM8(rsqrt, RSQRT)
+ELEM8(exp, EXP)
+ELEM8(expm1, EXPM1)
+ELEM8(exp2, EXP2)
+ELEM8(exp2m1, EXP2M1)
+ELEM8(exp10, EXP10)
+ELEM8(exp10m1, EXP10M1)
+ELEM8(log, LOG)
+ELEM8(logp1, LOGP1)
+ELEM8(log2, LOG2)
+ELEM8(log2p1, LOG2P1)
+ELEM8(log10, LOG10)
+ELEM8(log10p1, LOG10P1)
+ELEM8(sin, SIN)
+ELEM8(sinpi, SINPI)
+ELEM8(cos, COS)
+ELEM8(cospi, COSPI)
+ELEM8(tan, TAN)
+ELEM8(tanpi, TANPI)
+ELEM8(asin, ASIN)
+ELEM8(asinpi, ASINPI)
+ELEM8(acos, ACOS)
+ELEM8(acospi, ACOSPI)
+ELEM8(atan, ATAN)
+ELEM8(atanpi, ATANPI)
+ELEM8(sinh, SINH)
+ELEM8(cosh, COSH)
+ELEM8(tanh, TANH)
+ELEM8(asinh, ASINH)
+ELEM8(acosh, ACOSH)
+ELEM8(atanh, ATANH)
+
+/* ---------- posit8: 5.6 Elementary functions of two arguments ---------- */
+
+static uint8_t abs_bits8(uint8_t x)
+{
+  return (x & 0x80) ? negate_bits8(x) : x;
+}
+
+/* |x| = odd * 2^e, for x not zero or NaR.  */
+static void odd_form8(uint8_t x, uint64_t *odd, int *e)
+{
+  odd_form16((uint16_t)(x << 8), odd, e);
+}
+
+/* As p16_hypot, exactly in integers.  |a| = A 2^(sa-3), |b| = B 2^(sb-3)
+   with A, B 4-bit integers and sa >= sb.  If sa - sb >= 8 the result is
+   within a factor 1 + 2^-15 of |a|, far closer than the next midpoint, so
+   it rounds to |a|.  Otherwise A^2 4^(sa-sb) + B^2 < 2^22; shifted left by
+   40 its integer square root has 31 bits, plus a sticky bit.  */
+posit8_t p8_hypot(posit8_t a, posit8_t b)
+{
+  unpacked16 ua, ub, t;
+  uint8_t big;
+  uint64_t A, B, S, r;
+  int d, top;
+
+  if (a.v == POSIT8_NAR_BITS || b.v == POSIT8_NAR_BITS)
+    return POSIT8_NAR;
+  if (a.v == POSIT8_ZERO_BITS || b.v == POSIT8_ZERO_BITS)
+    return mk8(abs_bits8((uint8_t)(a.v | b.v)));
+  ua = decode8(a.v);
+  ub = decode8(b.v);
+  big = a.v;
+  if (ub.scale > ua.scale) {
+    t = ua;
+    ua = ub;
+    ub = t;
+    big = b.v;
+  }
+  d = ua.scale - ub.scale;
+  if (d >= 8)
+    return mk8(abs_bits8(big));
+  A = ua.sig >> 28;
+  B = ub.sig >> 28;
+  S = ((A * A) << (2 * d)) + B * B; /* < 2^22 */
+  S <<= 40;                         /* < 2^62; the root gains 20 bits */
+  r = isqrt64(S);
+  top = 63 - clz64(r);
+  /* sqrt(S) = r + fraction, and the result is sqrt(S) 2^(sb-3-20).  */
+  return mk8(encode8(0, ub.scale - 23 + top, r << (62 - top), S != r * r));
+}
+
+static int hard_lookup2_8(const uint8_t (*tab)[3], int n, uint8_t a,
+                          uint8_t b, uint8_t *result)
+{
+  for (int i = 0; i < n; i++)
+    if (tab[i][0] == a && tab[i][1] == b) {
+      *result = tab[i][2];
+      return 1;
+    }
+  return 0;
+}
+
+/* b is an integer-valued posit.  Every posit8 integer of magnitude 16 or
+   more is even, since at most 2 fraction bits follow the hidden bit
+   there.  */
+static int is_odd_integer8(uint8_t b)
+{
+  unpacked16 u = decode8(b);
+
+  if (u.scale < 0 || u.scale >= 4)
+    return 0;
+  return (int)(((u.sig >> 28) >> (3 - u.scale)) & 1);
+}
+
+/* As p16_pow, with the posit8 hard cases.  */
+posit8_t p8_pow(posit8_t a, posit8_t b)
+{
+  uint8_t r;
+  double y;
+  int neg = 0;
+
+  if (a.v == POSIT8_NAR_BITS || b.v == POSIT8_NAR_BITS)
+    return POSIT8_NAR;
+  if (b.v == POSIT8_ZERO_BITS)
+    return a.v == POSIT8_ZERO_BITS ? POSIT8_NAR : POSIT8_ONE;
+  if (a.v == POSIT8_ZERO_BITS)
+    return (b.v & 0x80) ? POSIT8_NAR : POSIT8_ZERO;
+  if (hard_lookup2_8(hard8_pow, HARD8_POW_N, a.v, b.v, &r))
+    return mk8(r);
+  if (a.v & 0x80) {
+    if (round_int8(b.v, RI_NEAREST) != b.v)
+      return POSIT8_NAR; /* complex */
+    neg = is_odd_integer8(b.v);
+  }
+  y = positive(pow(fabs(p8_to_double(a)), p8_to_double(b)));
+  return mk8(round_double8(neg ? -y : y));
+}
+
+/* As div_below16: y / x rounded as if slightly smaller in magnitude, for
+   atan2 with x > 0 and |y/x| < 2^-4.  Then atan(r) = r (1 - d) with
+   0 < d < r^2 / 3 < 2^-9.5.  A quotient r of two 4-bit significands that
+   is not a posit8 or a midpoint (5-bit significands) is more than 2^-9
+   (relative) from every midpoint, so the factor (1 - d) cannot move it
+   across one; if r is a posit or a midpoint, atan(r) lies just below it.  */
+static uint8_t div_below8(uint8_t y, uint8_t x)
+{
+  unpacked16 uy = decode8(y), ux = decode8(x);
+  uint64_t num = (uint64_t)uy.sig << 32, q = num / ux.sig, sig;
+  int scale = uy.scale - ux.scale, sticky = (num % ux.sig) != 0;
+
+  if (q >> 32) {
+    sig = q << 30;
+  } else {
+    sig = q << 31;
+    scale--;
+  }
+  if (!sticky) {
+    if (sig == UINT64_C(1) << 62) {
+      scale--;
+      sig = UINT64_C(0x7FFFFFFFFFFFFFFF);
+    } else {
+      sig--;
+    }
+    sticky = 1;
+  }
+  return encode8(uy.sign ^ ux.sign, scale, sig, sticky);
+}
+
+static uint8_t atan2_common8(posit8_t x, posit8_t y, const uint8_t (*hard)[3],
+                             int nhard, double scale)
+{
+  uint8_t r;
+
+  if (x.v == POSIT8_NAR_BITS || y.v == POSIT8_NAR_BITS
+      || (x.v == POSIT8_ZERO_BITS && y.v == POSIT8_ZERO_BITS))
+    return POSIT8_NAR_BITS;
+  if (scale == 1.0 && !(x.v & 0x80) && x.v != POSIT8_ZERO_BITS
+      && y.v != POSIT8_ZERO_BITS
+      && decode8(y.v).scale - decode8(x.v).scale <= -5)
+    return div_below8(y.v, x.v); /* small angle: |y/x| < 2^-4 */
+  if (hard_lookup2_8(hard, nhard, x.v, y.v, &r))
+    return r;
+  return round_double8(atan2(p8_to_double(y), p8_to_double(x)) / scale);
+}
+
+posit8_t p8_atan2(posit8_t x, posit8_t y)
+{
+  return mk8(atan2_common8(x, y, hard8_atan2, HARD8_ATAN2_N, 1.0));
+}
+
+posit8_t p8_atan2pi(posit8_t x, posit8_t y)
+{
+  return mk8(atan2_common8(x, y, hard8_atan2pi, HARD8_ATAN2PI_N, PI_D));
+}
+
+/* ---------- posit8: 5.7 Functions of three arguments ---------- */
+
+/* Exact: the product of three 4-bit significands fits in 12 bits.  */
+posit8_t p8_fmm(posit8_t a, posit8_t b, posit8_t c)
+{
+  unpacked16 ua, ub, uc;
+  uint64_t prod;
+  int top;
+
+  if (a.v == POSIT8_NAR_BITS || b.v == POSIT8_NAR_BITS
+      || c.v == POSIT8_NAR_BITS)
+    return POSIT8_NAR;
+  if (a.v == POSIT8_ZERO_BITS || b.v == POSIT8_ZERO_BITS
+      || c.v == POSIT8_ZERO_BITS)
+    return POSIT8_ZERO;
+  ua = decode8(a.v);
+  ub = decode8(b.v);
+  uc = decode8(c.v);
+  /* Each sig >> 28 is the 4-bit significand with value scale 2^-3.  */
+  prod = (uint64_t)(ua.sig >> 28) * (ub.sig >> 28) * (uc.sig >> 28);
+  top = 63 - clz64(prod);
+  return mk8(encode8(ua.sign ^ ub.sign ^ uc.sign,
+                     ua.scale + ub.scale + uc.scale - 9 + top,
+                     prod << (62 - top), 0));
+}
+
+/* ---------- posit8: 5.8 Functions of one posit and one integer ----------
+
+   As for posit16: exp(t) in double-double, with the same exact check
+   when the result is within 2^-70 of a midpoint.  */
+
+/* The midpoint between the positive posits u and u + 1: the 9-bit posit
+   u followed by a 1 bit, which as a posit16 (7 zero bits appended) has
+   the same value.  0 < u < maxPos.  */
+static double mid_value8(uint8_t u)
+{
+  unpacked16 m = decode16((uint16_t)((((unsigned)u << 1) | 1) << 7));
+  return ldexp((double)m.sig, m.scale - 31);
+}
+
+/* As round_dd16.  */
+static uint8_t round_dd8(dd y, int *ambiguous, uint8_t *if_exact, double *mid)
+{
+  uint8_t c = p8_from_double(y.hi).v;
+
+  *ambiguous = 0;
+  for (int side = 0; side < 2; side++) {
+    uint8_t lo = side ? c : (uint8_t)(c - 1);
+    double m, d;
+
+    if (lo == 0 || lo == POSIT8_MAXPOS_BITS)
+      continue;
+    m = mid_value8(lo);
+    d = (y.hi - m) + y.lo;
+    if (fabs(d) < ldexp(m, -70)) {
+      *ambiguous = 1;
+      *mid = m;
+      *if_exact = (lo & 1) ? (uint8_t)(lo + 1) : lo;
+      return d > 0 ? (uint8_t)(lo + 1) : lo;
+    }
+    if (side == 0 && d < 0)
+      return lo;
+    if (side == 1 && d > 0)
+      return (uint8_t)(lo + 1);
+  }
+  return c;
+}
+
+static uint8_t exp_round8(dd t, int *ambiguous, uint8_t *if_exact,
+                          double *mid)
+{
+  *ambiguous = 0;
+  if (t.hi > 18.0) /* e^18 > maxPos = e^16.6 */
+    return POSIT8_MAXPOS_BITS;
+  if (t.hi < -18.0)
+    return POSIT8_MINPOS_BITS;
+  return round_dd8(dd_exp(t), ambiguous, if_exact, mid);
+}
+
+/* As p16_compoundn.  */
+posit8_t p8_compoundn(posit8_t x, long long n)
+{
+  double xd, mid = 0;
+  int neg, amb;
+  uint8_t r, tie;
+
+  if (x.v == POSIT8_NAR_BITS)
+    return POSIT8_NAR;
+  if (n == 0)
+    return POSIT8_ONE;
+  if (x.v == 0xC0) /* x = -1: 0^n */
+    return n > 0 ? POSIT8_ZERO : POSIT8_NAR;
+  xd = p8_to_double(x);
+  neg = xd < -1.0 && (n % 2 != 0);
+  r = exp_round8(dd_mul(xd < -1.0 ? dd_log(two_sum(-1.0, -xd))
+                                  : dd_log1p(xd),
+                        dd_from_ll(n)),
+                 &amb, &tie, &mid);
+  if (amb) {
+    uint64_t X, base_odd, mid_odd;
+    int ex, mid_e, base_e = 0, exact = 0;
+    long long num = 0;
+
+    odd_form8(x.v, &X, &ex);
+    if (ex >= 0 && ex <= 40) {
+      num = 1 + ((x.v & 0x80) ? -1 : 1) * (long long)(X << ex);
+      exact = 1;
+    } else if (ex < 0 && ex >= -40) {
+      num = (1LL << -ex) + ((x.v & 0x80) ? -1 : 1) * (long long)X;
+      base_e = ex;
+      exact = 1;
+    }
+    if (exact) {
+      base_odd = (uint64_t)(num < 0 ? -num : num);
+      while (!(base_odd & 1)) {
+        base_odd >>= 1;
+        base_e++;
+      }
+      odd_form_double(mid, &mid_odd, &mid_e);
+      if (int_pow_equals(base_odd, base_e, n, mid_odd, mid_e))
+        r = tie;
+    }
+  }
+  return mk8(neg ? negate_bits8(r) : r);
+}
+
+/* As p16_rootn.  */
+posit8_t p8_rootn(posit8_t x, long long n)
+{
+  int neg, amb;
+  uint8_t r, tie;
+  double mid = 0;
+
+  if (x.v == POSIT8_NAR_BITS || n == 0)
+    return POSIT8_NAR;
+  if (x.v == POSIT8_ZERO_BITS)
+    return n > 0 ? POSIT8_ZERO : POSIT8_NAR;
+  neg = (x.v & 0x80) != 0;
+  if (neg && n % 2 == 0)
+    return POSIT8_NAR;
+  r = exp_round8(dd_div(dd_log(dd_make(fabs(p8_to_double(x)), 0.0)),
+                        dd_from_ll(n)),
+                 &amb, &tie, &mid);
+  if (amb) {
+    uint64_t X, mid_odd;
+    int ex, mid_e;
+
+    odd_form8(x.v, &X, &ex);
+    odd_form_double(mid, &mid_odd, &mid_e);
+    if (int_pow_equals(mid_odd, mid_e, n, X, ex))
+      r = tie;
+  }
+  return mk8(neg ? negate_bits8(r) : r);
+}
+
+/* ---------- posit8: 5.11 Functions involving quire value arguments ----------
+
+   quire8_t is a 128-bit 2's complement integer times 2^-48 (minPos^2).
+   Every posit8 and every product of two is an exact multiple of 2^-48
+   below 2^97, and the 31 carry-guard bits above bit 96 absorb at least
+   2^31 - 1 maximal products.  NaR is the sign bit alone, so an exact
+   result of -2^79 is NaR too.  */
+
+_Static_assert(sizeof(quire8_t) == 16, "quire8_t must be 2 x 64 bits");
+
+#define Q8_SIGN UINT64_C(0x8000000000000000)
+#define Q8_FRAC_BITS 48
+
+static int q8_is_nar(quire8_t q)
+{
+  return q.v[1] == Q8_SIGN && q.v[0] == 0;
+}
+
+static quire8_t q8_negate(quire8_t q)
+{
+  quire8_t r;
+
+  r.v[0] = ~q.v[0] + 1;
+  r.v[1] = ~q.v[1] + (r.v[0] == 0);
+  return r;
+}
+
+static quire8_t q8_add(quire8_t a, quire8_t b)
+{
+  quire8_t r;
+
+  r.v[0] = a.v[0] + b.v[0];
+  r.v[1] = a.v[1] + b.v[1] + (r.v[0] < a.v[0]);
+  if ((((a.v[1] ^ r.v[1]) & (b.v[1] ^ r.v[1])) & Q8_SIGN) != 0)
+    return QUIRE8_NAR;
+  return r;
+}
+
+/* m * 2^s; for s < 0 the bits shifted out must be zero.  */
+static quire8_t q8_shifted(uint64_t m, int s)
+{
+  quire8_t q = QUIRE8_ZERO_INIT;
+  int w, b;
+
+  if (s < 0) {
+    m >>= -s;
+    s = 0;
+  }
+  w = s / 64;
+  b = s % 64;
+  q.v[w] = m << b;
+  if (b != 0 && w < 1)
+    q.v[1] = m >> (64 - b);
+  return q;
+}
+
+static quire8_t q8_from_posit(uint8_t p)
+{
+  unpacked16 u;
+  quire8_t q;
+
+  if (p == POSIT8_ZERO_BITS)
+    return QUIRE8_ZERO;
+  u = decode8(p);
+  /* A shift of -7 .. 40; for negative shifts only zero bits go.  */
+  q = q8_shifted(u.sig, u.scale - 31 + Q8_FRAC_BITS);
+  return u.sign ? q8_negate(q) : q;
+}
+
+static quire8_t q8_product(uint8_t a, uint8_t b)
+{
+  unpacked16 ua, ub;
+  quire8_t q;
+
+  if (a == POSIT8_ZERO_BITS || b == POSIT8_ZERO_BITS)
+    return QUIRE8_ZERO;
+  ua = decode8(a);
+  ub = decode8(b);
+  /* 4-bit significands: value = m * 2^(sa + sb - 6), a shift of -6 .. 88. */
+  q = q8_shifted((uint64_t)(ua.sig >> 28) * (ub.sig >> 28),
+                 ua.scale + ub.scale - 6 + Q8_FRAC_BITS);
+  return ua.sign != ub.sign ? q8_negate(q) : q;
+}
+
+quire8_t p8_ptoq(posit8_t a)
+{
+  return a.v == POSIT8_NAR_BITS ? QUIRE8_NAR : q8_from_posit(a.v);
+}
+
+quire8_t p8_qneg(quire8_t q)
+{
+  return q8_negate(q);
+}
+
+quire8_t p8_qabs(quire8_t q)
+{
+  return (q.v[1] & Q8_SIGN) ? q8_negate(q) : q;
+}
+
+quire8_t p8_qadd(quire8_t q, posit8_t a)
+{
+  if (q8_is_nar(q) || a.v == POSIT8_NAR_BITS)
+    return QUIRE8_NAR;
+  return q8_add(q, q8_from_posit(a.v));
+}
+
+quire8_t p8_qsub(quire8_t q, posit8_t a)
+{
+  if (q8_is_nar(q) || a.v == POSIT8_NAR_BITS)
+    return QUIRE8_NAR;
+  return q8_add(q, q8_from_posit(negate_bits8(a.v)));
+}
+
+quire8_t p8_qaddq(quire8_t q, quire8_t t)
+{
+  if (q8_is_nar(q) || q8_is_nar(t))
+    return QUIRE8_NAR;
+  return q8_add(q, t);
+}
+
+quire8_t p8_qsubq(quire8_t q, quire8_t t)
+{
+  if (q8_is_nar(q) || q8_is_nar(t))
+    return QUIRE8_NAR;
+  return q8_add(q, q8_negate(t));
+}
+
+quire8_t p8_qmuladd(quire8_t q, posit8_t a, posit8_t b)
+{
+  if (q8_is_nar(q) || a.v == POSIT8_NAR_BITS || b.v == POSIT8_NAR_BITS)
+    return QUIRE8_NAR;
+  return q8_add(q, q8_product(a.v, b.v));
+}
+
+quire8_t p8_qmulsub(quire8_t q, posit8_t a, posit8_t b)
+{
+  if (q8_is_nar(q) || a.v == POSIT8_NAR_BITS || b.v == POSIT8_NAR_BITS)
+    return QUIRE8_NAR;
+  return q8_add(q, q8_product(negate_bits8(a.v), b.v));
+}
+
+posit8_t p8_qtop(quire8_t q)
+{
+  int sign, top, shift, sticky = 0;
+  uint64_t sig;
+
+  if (q8_is_nar(q))
+    return POSIT8_NAR;
+  sign = (q.v[1] & Q8_SIGN) != 0;
+  if (sign)
+    q = q8_negate(q);
+  if (q.v[1] != 0)
+    top = 64 + 63 - clz64(q.v[1]);
+  else if (q.v[0] != 0)
+    top = 63 - clz64(q.v[0]);
+  else
+    return POSIT8_ZERO;
+  shift = top - 62; /* the bit that lands at bit 0 of sig */
+  if (shift <= 0) {
+    sig = q.v[0] << -shift;
+  } else if (shift < 64) {
+    sig = (q.v[0] >> shift) | (q.v[1] << (64 - shift));
+    sticky = (q.v[0] & ((UINT64_C(1) << shift) - 1)) != 0;
+  } else {
+    sig = q.v[1] >> (shift - 64);
+    sticky = q.v[0] != 0
+             || (shift > 64
+                 && (q.v[1] & ((UINT64_C(1) << (shift - 64)) - 1)) != 0);
+  }
+  return mk8(encode8(sign, top - Q8_FRAC_BITS, sig, sticky));
+}
+
+/* ---------- posit8: 6.1 Conversions between precisions ---------- */
+
+posit16_t p8_to_p16(posit8_t a)
+{
+  posit16_t c = { .v = (uint16_t)(a.v << 8) };
+  return c;
+}
+
+posit32_t p8_to_p32(posit8_t a)
+{
+  return mk32((uint32_t)a.v << 24);
+}
+
+posit8_t p16_to_p8(posit16_t a)
+{
+  unpacked16 u;
+
+  if (a.v == POSIT16_NAR_BITS || a.v == POSIT16_ZERO_BITS)
+    return mk8((uint8_t)(a.v >> 8));
+  u = decode16(a.v);
+  return mk8(encode8(u.sign, u.scale, (uint64_t)u.sig << 31, 0));
+}
+
+posit8_t p32_to_p8(posit32_t a)
+{
+  unpacked32 u;
+
+  if (a.v == POSIT32_NAR_BITS || a.v == POSIT32_ZERO_BITS)
+    return mk8((uint8_t)(a.v >> 24));
+  u = decode32(a.v);
+  return mk8(encode8(u.sign, u.scale, (uint64_t)u.sig << 31, 0));
+}
+
+posit16_t p16_from_p8(posit8_t a) { return p8_to_p16(a); }
+posit32_t p32_from_p8(posit8_t a) { return p8_to_p32(a); }
+posit8_t p8_from_p16(posit16_t a) { return p16_to_p8(a); }
+posit8_t p8_from_p32(posit32_t a) { return p32_to_p8(a); }
+
+/* ---------- posit8: 6.3 Conversions to and from decimal strings ---------- */
+
+static void mid_dyadic8(uint8_t u, uint64_t *m, int *e)
+{
+  int ex;
+  double f = frexp(mid_value8(u), &ex); /* exact: 5 bits */
+  *m = (uint64_t)ldexp(f, 53);
+  *e = ex - 53;
+}
+
+/* As round_decimal16.  */
+static uint8_t round_decimal8(const big *n, int q, double guess)
+{
+  uint8_t c = p8_from_double(guess).v; /* in [minPos, maxPos] */
+  uint64_t m;
+  int e, r;
+
+  for (;;) {
+    if (c > POSIT8_MINPOS_BITS) {
+      mid_dyadic8((uint8_t)(c - 1), &m, &e);
+      r = cmp_dec_bin(n, q, m, e);
+      if (r < 0) {
+        c--;
+        continue;
+      }
+      if (r == 0)
+        return (c & 1) ? (uint8_t)(c - 1) : c;
+    }
+    if (c < POSIT8_MAXPOS_BITS) {
+      mid_dyadic8(c, &m, &e);
+      r = cmp_dec_bin(n, q, m, e);
+      if (r > 0) {
+        c++;
+        continue;
+      }
+      if (r == 0)
+        return (c & 1) ? (uint8_t)(c + 1) : c;
+    }
+    return c;
+  }
+}
+
+posit8_t p8_from_str(const char *s, bool *valid)
+{
+  posit8_t r = POSIT8_NAR;
+  decimal d;
+  int kind = parse_decimal(s, &d);
+
+  if (kind == 2) {
+    if (d.ndig == 0) {
+      r.v = POSIT8_ZERO_BITS;
+    } else {
+      long mag = d.q + d.ndig - 1; /* the value is in [10^mag, 10^(mag+1)) */
+      if (mag >= 8) /* at least 10^8 > maxPos */
+        r.v = POSIT8_MAXPOS_BITS;
+      else if (mag <= -9) /* below 10^-8 < minPos */
+        r.v = POSIT8_MINPOS_BITS;
+      else
+        r.v = round_decimal8(&d.n, (int)d.q, decimal_guess(&d));
+      if (d.neg)
+        r.v = negate_bits8(r.v);
+    }
+  }
+  if (valid)
+    *valid = kind != 0;
+  return r;
+}
+
+/* As shortest16.  */
+static void shortest8(uint8_t p, uint64_t m, int e, double x, uint64_t *d,
+                      int *q)
+{
+  big one, t;
+  int k = (int)floor(log10(x));
+
+  big_set(&one, 1);
+  while (cmp_dec_bin(&one, k, m, e) > 0)
+    k--;
+  while (cmp_dec_bin(&one, k + 1, m, e) <= 0)
+    k++;
+
+  for (int nd = 1;; nd++) {
+    int qq = k - nd + 1;
+    uint64_t f = (uint64_t)floor(x / pow(10.0, qq)), c;
+    int okf, okc;
+
+    for (;;) {
+      big_set(&t, f);
+      if (f > 0 && cmp_dec_bin(&t, qq, m, e) > 0) {
+        f--;
+        continue;
+      }
+      big_set(&t, f + 1);
+      if (cmp_dec_bin(&t, qq, m, e) <= 0) {
+        f++;
+        continue;
+      }
+      break;
+    }
+    big_set(&t, f);
+    if (cmp_dec_bin(&t, qq, m, e) == 0) {
+      *d = f;
+      *q = qq;
+      return;
+    }
+    c = f + 1;
+    okf = f > 0 && round_decimal8(&t, qq, (double)f * pow(10.0, qq)) == p;
+    big_set(&t, c);
+    okc = round_decimal8(&t, qq, (double)c * pow(10.0, qq)) == p;
+    if (okf && okc) {
+      int r;
+      big_set(&t, 10 * f + 5);
+      r = cmp_dec_bin(&t, qq - 1, m, e);
+      okf = r > 0 || (r == 0 && f % 2 == 0);
+      okc = !okf;
+    }
+    if (okf || okc) {
+      *d = okf ? f : c;
+      *q = qq;
+      return;
+    }
+  }
+}
+
+int p8_to_str(char *s, size_t size, posit8_t a)
+{
+  char buf[40];
+  int len;
+
+  if (a.v == POSIT8_NAR_BITS) {
+    len = sprintf(buf, "NaR");
+  } else if (a.v == POSIT8_ZERO_BITS) {
+    len = sprintf(buf, "0");
+  } else {
+    uint8_t p = abs_bits8(a.v);
+    unpacked16 u = decode8(p);
+    uint64_t d;
+    int q;
+
+    /* 4 significant bits: value = (sig >> 28) * 2^(scale - 3).  */
+    shortest8(p, u.sig >> 28, u.scale - 3, p8_to_double(mk8(p)), &d, &q);
+    len = format_decimal(buf, (a.v & 0x80) != 0, d, q);
+  }
+  return copy_out(s, size, buf, len);
+}
+
+/* ---------- posit8: 6.4 Conversions to and from integer formats ---------- */
+
+static int round_to_integer8(posit8_t a, int *neg, uint64_t *mag)
+{
+  uint8_t r;
+  unpacked16 u;
+
+  if (a.v == POSIT8_NAR_BITS)
+    return 0;
+  r = p8_nearest(a).v;
+  *neg = 0;
+  *mag = 0;
+  if (r == POSIT8_ZERO_BITS)
+    return 1;
+  u = decode8(r); /* an integer, so 0 <= scale <= 24 */
+  *neg = u.sign;
+  *mag = u.sig >> (31 - u.scale);
+  return 1;
+}
+
+static int64_t to_signed8(posit8_t a, int bits)
+{
+  uint64_t mag, lim = UINT64_C(1) << (bits - 1);
+  int neg;
+
+  if (!round_to_integer8(a, &neg, &mag) || mag > lim - !neg)
+    return -(int64_t)(lim - 1) - 1;
+  return neg ? -(int64_t)mag : (int64_t)mag; /* mag <= 2^24 */
+}
+
+static uint64_t to_unsigned8(posit8_t a, int bits)
+{
+  uint64_t mag, msb = UINT64_C(1) << (bits - 1);
+  int neg;
+
+  if (!round_to_integer8(a, &neg, &mag) || (neg && mag != 0)
+      || (mag >> (bits - 1)) > 1)
+    return msb;
+  return mag;
+}
+
+int8_t p8_to_i8(posit8_t a) { return (int8_t)to_signed8(a, 8); }
+int16_t p8_to_i16(posit8_t a) { return (int16_t)to_signed8(a, 16); }
+int32_t p8_to_i32(posit8_t a) { return (int32_t)to_signed8(a, 32); }
+int64_t p8_to_i64(posit8_t a) { return to_signed8(a, 64); }
+uint8_t p8_to_u8(posit8_t a) { return (uint8_t)to_unsigned8(a, 8); }
+uint16_t p8_to_u16(posit8_t a) { return (uint16_t)to_unsigned8(a, 16); }
+uint32_t p8_to_u32(posit8_t a) { return (uint32_t)to_unsigned8(a, 32); }
+uint64_t p8_to_u64(posit8_t a) { return to_unsigned8(a, 64); }
+
+static posit8_t from_magnitude8(int neg, uint64_t mag)
+{
+  int lz;
+
+  if (mag == 0)
+    return POSIT8_ZERO;
+  lz = clz64(mag);
+  mag <<= lz;
+  return mk8(encode8(neg, 63 - lz, mag >> 1, (int)(mag & 1)));
+}
+
+static posit8_t from_signed8(int64_t x, int bits)
+{
+  uint64_t lim = UINT64_C(1) << (bits - 1);
+  uint64_t mag = x < 0 ? 0 - (uint64_t)x : (uint64_t)x;
+
+  if (x < 0 && mag == lim)
+    return POSIT8_NAR;
+  return from_magnitude8(x < 0, mag);
+}
+
+static posit8_t from_unsigned8(uint64_t x, int bits)
+{
+  if (x == UINT64_C(1) << (bits - 1))
+    return POSIT8_NAR;
+  return from_magnitude8(0, x);
+}
+
+posit8_t p8_from_i8(int8_t x) { return from_signed8(x, 8); }
+posit8_t p8_from_i16(int16_t x) { return from_signed8(x, 16); }
+posit8_t p8_from_i32(int32_t x) { return from_signed8(x, 32); }
+posit8_t p8_from_i64(int64_t x) { return from_signed8(x, 64); }
+posit8_t p8_from_u8(uint8_t x) { return from_unsigned8(x, 8); }
+posit8_t p8_from_u16(uint16_t x) { return from_unsigned8(x, 16); }
+posit8_t p8_from_u32(uint32_t x) { return from_unsigned8(x, 32); }
+posit8_t p8_from_u64(uint64_t x) { return from_unsigned8(x, 64); }
+
+/* ---------- posit8: float, double and long double ---------- */
+
+/* Every posit8 is a posit16 value, so these are exact.  */
+float p8_to_float(posit8_t a)
+{
+  return p16_to_float(p8_to_p16(a));
+}
+
+double p8_to_double(posit8_t a)
+{
+  return p16_to_double(p8_to_p16(a));
+}
+
+long double p8_to_long_double(posit8_t a)
+{
+  return (long double)p8_to_double(a);
+}
+
+posit8_t p8_from_float(float x)
+{
+  return p8_from_double((double)x); /* exact widening */
+}
+
+posit8_t p8_from_double(double x)
+{
+  uint64_t bits, mant, sig;
+  int sign, bexp, scale;
+
+  memcpy(&bits, &x, sizeof bits);
+  sign = (int)(bits >> 63);
+  bexp = (int)((bits >> 52) & 0x7FF);
+  mant = bits & ((UINT64_C(1) << 52) - 1);
+  if (bexp == 0x7FF)
+    return POSIT8_NAR;
+  if (bexp == 0) {
+    int top;
+
+    if (mant == 0)
+      return POSIT8_ZERO;
+    top = 63 - clz64(mant);
+    scale = top - 1074;
+    sig = mant << (62 - top);
+  } else {
+    scale = bexp - 1023;
+    sig = (mant | (UINT64_C(1) << 52)) << 10;
+  }
+  return mk8(encode8(sign, scale, sig, 0));
+}
+
+/* As p16_from_long_double.  */
+posit8_t p8_from_long_double(long double x)
+{
+  long double m, t;
+  uint64_t hi;
+  int e, sign;
+
+  if (isnan(x) || isinf(x))
+    return POSIT8_NAR;
+  if (x == 0.0L)
+    return POSIT8_ZERO;
+  sign = x < 0.0L;
+  m = frexpl(sign ? -x : x, &e);
+  t = ldexpl(m, 63);
+  hi = (uint64_t)t;
+  return mk8(encode8(sign, e - 1, hi, t - (long double)hi != 0.0L));
 }

@@ -10,10 +10,11 @@ infinities, no signed zero, and no overflow or underflow: results saturate at
 
 ## Status
 
-Two precisions are implemented: posit16 (`posit16_t`, `p16_` functions)
-and posit32 (`posit32_t`, `p32_` functions). Every `p16_` function in the
-table below has a `p32_` counterpart with the same semantics. Differences
-are described in [posit32](#posit32).
+Three precisions are implemented: posit8 (`posit8_t`, `p8_` functions),
+posit16 (`posit16_t`, `p16_` functions) and posit32 (`posit32_t`, `p32_`
+functions). Every `p16_` function in the table below has a `p8_` and a
+`p32_` counterpart with the same semantics. Differences are described in
+[posit8](#posit8) and [posit32](#posit32).
 
 | Function | Standard name | Notes |
 |---|---|---|
@@ -63,9 +64,13 @@ are described in [posit32](#posit32).
 | `p32_to_p16(a)` | `p32To16` (§6.1) | correctly rounded |
 | `p32_from_p16(a)` | same as `p16_to_p32` | exact |
 | `p16_from_p32(a)` | same as `p32_to_p16` | correctly rounded |
+| `p8_to_p16(a)`, `p8_to_p32(a)` | `p8To16`, `p8To32` (§6.1) | exact |
+| `p16_to_p8(a)`, `p32_to_p8(a)` | `p16To8`, `p32To8` (§6.1) | correctly rounded |
+| `p16_from_p8(a)`, `p32_from_p8(a)` | same as `p8_to_p16`, `p8_to_p32` | exact |
+| `p8_from_p16(a)`, `p8_from_p32(a)` | same as `p16_to_p8`, `p32_to_p8` | correctly rounded |
 
 Every function and conversion that the 2022 standard requires for these
-two precisions is implemented. Planned work outside the standard is listed
+three precisions is implemented. Planned work outside the standard is listed
 in [TODO.md](TODO.md).
 
 Deviations from the 2022 standard in the implemented functions: none. The
@@ -74,16 +79,17 @@ choices the standard leaves open are listed under
 
 ## Formats
 
-| Property | posit16 | posit32 |
-|---|---|---|
-| Precision n | 16 bits | 32 bits |
-| Exponent bits es | 2 | 2 |
-| Fraction bits | 0 to 11 | 0 to 27 |
-| minPos | 2⁻⁵⁶ ≈ 1.4 × 10⁻¹⁷ (`0x0001`) | 2⁻¹²⁰ ≈ 7.5 × 10⁻³⁷ (`0x00000001`) |
-| maxPos | 2⁵⁶ ≈ 7.2 × 10¹⁶ (`0x7FFF`) | 2¹²⁰ ≈ 1.3 × 10³⁶ (`0x7FFFFFFF`) |
-| One | `0x4000` | `0x40000000` |
-| NaR | `0x8000` | `0x80000000` |
-| Quire | 256 bits (`quire16_t`) | 512 bits (`quire32_t`) |
+| Property | posit8 | posit16 | posit32 |
+|---|---|---|---|
+| Precision n | 8 bits | 16 bits | 32 bits |
+| Exponent bits es | 2 | 2 | 2 |
+| Fraction bits | 0 to 3 | 0 to 11 | 0 to 27 |
+| minPos | 2⁻²⁴ ≈ 6.0 × 10⁻⁸ (`0x01`) | 2⁻⁵⁶ ≈ 1.4 × 10⁻¹⁷ (`0x0001`) | 2⁻¹²⁰ ≈ 7.5 × 10⁻³⁷ (`0x00000001`) |
+| maxPos | 2²⁴ ≈ 1.7 × 10⁷ (`0x7F`) | 2⁵⁶ ≈ 7.2 × 10¹⁶ (`0x7FFF`) | 2¹²⁰ ≈ 1.3 × 10³⁶ (`0x7FFFFFFF`) |
+| One | `0x40` | `0x4000` | `0x40000000` |
+| NaR | `0x80` | `0x8000` | `0x80000000` |
+| pIntMax | 16 | 1024 | 2²³ |
+| Quire | 128 bits (`quire8_t`) | 256 bits (`quire16_t`) | 512 bits (`quire32_t`) |
 
 ## Usage
 
@@ -108,8 +114,35 @@ comes in two forms:
 - The matching `*_BITS` constants are integer constant expressions, for
   static initializers, `switch` labels and comparisons with `.v`.
 
-The posit32 names follow the same pattern: `posit32_t`, `POSIT32_ONE`,
-`POSIT32_NAR_BITS`, `quire32_t`, `QUIRE32_ZERO` and so on.
+The posit8 and posit32 names follow the same pattern: `posit8_t`,
+`POSIT8_ONE`, `POSIT32_NAR_BITS`, `quire32_t`, `QUIRE8_ZERO` and so on.
+
+## posit8
+
+Each `p8_` function behaves like its `p16_` counterpart: same Section 5.1
+rules, saturation, argument order, string syntax and integer conversion
+rules, and the same methods. The differences are only in the numbers:
+
+- **Strings.** No posit8 needs more than 2 significant digits. The longest
+  output is 7 characters (`-0.0015`, `-300000`), so `POSIT8_STR_MAX` is 8.
+  maxPos prints as `2e+07` and minPos as `6e-08`.
+- **Integer conversions.** Every integer up to pIntMax = 16 is a posit8.
+  Larger integers round per §4.1, so `p8_from_i32(17)` is 16.
+- **Quire.** `quire8_t` is a 128-bit 2's complement integer times 2⁻⁴⁸
+  (minPos²), as two `uint64_t` limbs, least significant first. 1.0 is bit
+  48. It has the same 31 carry-guard bits, and NaR is again the sign bit
+  alone, which makes an exact result of −2⁷⁹ NaR too.
+- **Elementary functions** work as for posit16 (a `double` from the C
+  math library, rounded, with a table of hard inputs). The table,
+  `posit8_elementary.inc`, comes from evaluating every input with MPFR:
+  53 inputs whose results lie within 2⁻⁴⁰ of a midpoint. All 53 are exact
+  ties: 50 of `pow`, such as (2⁻¹¹)² = 2⁻²², the midpoint between the
+  posits 2⁻²⁴ and 2⁻²⁰, plus `log2(2¹⁸) = 18`, `log2(2⁻¹⁸) = −18` and
+  `exp2m1(−5) = −31/32`. As for posit16, `atan2` of a tiny angle is computed
+  exactly as y/x rounded slightly down.
+- **Conversions between precisions.** `p8_to_p16` and `p8_to_p32` append
+  zero bits, which §6.1 says is exact. `p16_to_p8` and `p32_to_p8` round
+  per §4.1, saturating at the posit8 minPos and maxPos.
 
 ## posit32
 
@@ -416,8 +449,9 @@ How they are computed:
 
 ## Quire
 
-This section describes `quire16_t`; `quire32_t` is the same at twice the
-size (see [posit32](#posit32)).
+This section describes `quire16_t`; `quire8_t` and `quire32_t` are the
+same at half and twice the size (see [posit8](#posit8) and
+[posit32](#posit32)).
 
 The quire (§3.4, §5.11) is a 256-bit fixed-point accumulator. It holds
 sums of posit16 values and of products of two posit16 values exactly, so a
@@ -450,7 +484,8 @@ posit16_t dot = p16_qtop(q);  /* x . y, rounded once */
 
 ```sh
 make                  # builds libposit.a
-make test             # runs the posit16 and posit32 unit tests
+make test             # runs the posit8, posit16 and posit32 unit tests
+make test8            # posit8 only (a few seconds; exhaustive)
 make test16           # posit16 only (under a minute)
 make test32           # posit32 only (under a minute)
 make test-exhaustive  # posit16: all 2^32 operand pairs per operation,
@@ -468,7 +503,9 @@ make gen-elementary   # regenerates posit16_elementary.inc,
                       # test/elementary_pairs.inc and
                       # test/elementary_expected.inc (also needs a C
                       # compiler; a few minutes)
-make check-elementary32  # the same check for posit32
+make gen-elementary8     # regenerates posit8_elementary.inc and
+                         # test/elementary8_expected.inc (seconds)
+make check-elementary32  # the same check as check-elementary, for posit32
 make gen-elementary32    # regenerates test/elementary32_inputs.inc and
                          # test/elementary32_expected.inc (needs a C
                          # compiler; about an hour on 12 cores, for the
@@ -591,6 +628,34 @@ It covers:
     each two-argument function, 131,072 triples for `fmm` and 65,536
     (x, n) pairs for `compoundn` and `rootn`.
 
+`make test8` runs `test/test_posit8`. posit8 is small enough to test
+almost everything exhaustively. Its reference does not use posit.c: it
+decodes posits with the standard's §3.3 formula into exact doubles (posit8
+values and midpoints have at most 5 significant bits, so the sums,
+products and comparisons it needs are exact) and rounds with the §4.1
+algorithm. It covers:
+
+- every operand pair for `add`, `sub`, `mul`, `div` and the comparisons,
+  and every triple for `fmm` (2²⁴);
+- every posit for the basic functions;
+- every posit16 for `p16_to_p8`, and posit32 values at and next to every
+  posit8 midpoint plus random ones for `p32_to_p8`;
+- `float`, `double` and `long double` conversions at and next to every
+  posit and midpoint, specials and random values, and every posit in all
+  four rounding modes;
+- every posit and every 8-bit and 16-bit integer for the integer
+  conversions, and integers near every power of two;
+- every posit for `p8_to_str`, and every midpoint exactly and nudged for
+  `p8_from_str`, against an exact bignum parse;
+- every posit and every pair for the single quire operations, and random
+  sequences against a 192-bit reference that reach overflow;
+- every input of every §5.5–5.8 function against MPFR, in all four
+  rounding modes: all 256 posits for the one-argument functions, all
+  65,536 pairs for `hypot`, `pow`, `atan2` and `atan2pi`, and all 256
+  posits with 168 values of n (−70 to 70, large values up to ±2⁶³) for
+  `compoundn` and `rootn`. The expected results are in
+  `test/elementary8_expected.inc`.
+
 ## Implementation notes
 
 Each operation decodes its operands into sign, scale and an integer
@@ -604,6 +669,11 @@ floating-point arithmetic, and the float and double conversions work on
 bit patterns. The quire functions work in 256-bit integer arithmetic. Only the
 elementary functions, `pow`, `atan2`, `atan2pi`, `compoundn` and `rootn`
 use floating point (see above).
+
+The posit8 code also mirrors the posit16 code. A posit8 with 8 zero bits
+appended is a posit16 with the same value, so `decode8` is `decode16` on
+the widened pattern, and `encode8` rounds to 7 bits exactly as `encode16`
+rounds to 15.
 
 The posit32 code mirrors the posit16 code function by function: the
 decoded significand still fits in 32 bits, and `encode32` rounds a 63-bit

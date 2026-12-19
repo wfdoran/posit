@@ -445,4 +445,179 @@ posit32_t p32_from_float(float x);
 posit32_t p32_from_double(double x);
 posit32_t p32_from_long_double(long double x);
 
+/* ====================================================================== */
+/* posit8: n = 8, es = 2.  minPos = 2^-24, maxPos = 2^24.
+
+   Every p16_ function has a p8_ counterpart with the same semantics.
+   Differences are noted where they occur.  */
+
+typedef struct {
+  uint8_t v;
+} posit8_t;
+
+/* The quire8 format (Section 3.4): a 128-bit 2's complement integer times
+   2^-48.  Limbs are least significant first: v[0] holds bits 0-63, and
+   the sign bit is bit 63 of v[1].  1.0 is bit 48 of v[0].  NaR is the
+   sign bit alone.  */
+typedef struct {
+  uint64_t v[2];
+} quire8_t;
+
+#define POSIT8_NAR_BITS    (UINT8_C(0x80))
+#define POSIT8_ZERO_BITS   (UINT8_C(0x00))
+#define POSIT8_ONE_BITS    (UINT8_C(0x40))
+#define POSIT8_MAXPOS_BITS (UINT8_C(0x7F))
+#define POSIT8_MINPOS_BITS (UINT8_C(0x01))
+
+#define POSIT8_NAR    ((posit8_t) {.v = POSIT8_NAR_BITS})
+#define POSIT8_ZERO   ((posit8_t) {.v = POSIT8_ZERO_BITS})
+#define POSIT8_ONE    ((posit8_t) {.v = POSIT8_ONE_BITS})
+#define POSIT8_MAXPOS ((posit8_t) {.v = POSIT8_MAXPOS_BITS})
+#define POSIT8_MINPOS ((posit8_t) {.v = POSIT8_MINPOS_BITS})
+
+#define QUIRE8_ZERO_INIT {.v = {0, 0}}
+#define QUIRE8_NAR_INIT  {.v = {0, UINT64_C(0x8000000000000000)}}
+
+#define QUIRE8_ZERO ((quire8_t) QUIRE8_ZERO_INIT)
+#define QUIRE8_NAR  ((quire8_t) QUIRE8_NAR_INIT)
+
+/* 5.2 Basic functions of one posit value argument. */
+posit8_t p8_neg(posit8_t x);
+posit8_t p8_abs(posit8_t x);
+posit8_t p8_sign(posit8_t x);
+posit8_t p8_nearest(posit8_t x);
+posit8_t p8_ceil(posit8_t x);
+posit8_t p8_floor(posit8_t x);
+posit8_t p8_next(posit8_t x);
+posit8_t p8_prior(posit8_t x);
+
+/* 5.3 Comparison functions of two posit value arguments. */
+bool p8_cmpeq(posit8_t a, posit8_t b);
+bool p8_cmpneq(posit8_t a, posit8_t b);
+bool p8_cmpgt(posit8_t a, posit8_t b);
+bool p8_cmpge(posit8_t a, posit8_t b);
+bool p8_cmplt(posit8_t a, posit8_t b);
+bool p8_cmple(posit8_t a, posit8_t b);
+
+/* 5.4 Arithmetic functions of two posit value arguments. */
+posit8_t p8_add(posit8_t a, posit8_t b);
+posit8_t p8_sub(posit8_t a, posit8_t b);
+posit8_t p8_mul(posit8_t a, posit8_t b);
+posit8_t p8_div(posit8_t a, posit8_t b);
+
+/* 5.5 Elementary functions of one posit value argument. */
+posit8_t p8_sqrt(posit8_t x);
+posit8_t p8_rsqrt(posit8_t x);
+posit8_t p8_exp(posit8_t x);
+posit8_t p8_expm1(posit8_t x);
+posit8_t p8_exp2(posit8_t x);
+posit8_t p8_exp2m1(posit8_t x);
+posit8_t p8_exp10(posit8_t x);
+posit8_t p8_exp10m1(posit8_t x);
+posit8_t p8_log(posit8_t x);
+posit8_t p8_logp1(posit8_t x);
+posit8_t p8_log2(posit8_t x);
+posit8_t p8_log2p1(posit8_t x);
+posit8_t p8_log10(posit8_t x);
+posit8_t p8_log10p1(posit8_t x);
+posit8_t p8_sin(posit8_t x);
+posit8_t p8_sinpi(posit8_t x);
+posit8_t p8_cos(posit8_t x);
+posit8_t p8_cospi(posit8_t x);
+posit8_t p8_tan(posit8_t x);
+posit8_t p8_tanpi(posit8_t x);
+posit8_t p8_asin(posit8_t x);
+posit8_t p8_asinpi(posit8_t x);
+posit8_t p8_acos(posit8_t x);
+posit8_t p8_acospi(posit8_t x);
+posit8_t p8_atan(posit8_t x);
+posit8_t p8_atanpi(posit8_t x);
+posit8_t p8_sinh(posit8_t x);
+posit8_t p8_cosh(posit8_t x);
+posit8_t p8_tanh(posit8_t x);
+posit8_t p8_asinh(posit8_t x);
+posit8_t p8_acosh(posit8_t x);
+posit8_t p8_atanh(posit8_t x);
+
+/* 5.6 Elementary functions of two posit value arguments.  Same argument
+   order as the p16_ versions: p8_atan2(x, y) is C's atan2(y, x).  */
+posit8_t p8_hypot(posit8_t a, posit8_t b);
+posit8_t p8_pow(posit8_t a, posit8_t b);
+posit8_t p8_atan2(posit8_t a, posit8_t b);
+posit8_t p8_atan2pi(posit8_t a, posit8_t b);
+
+/* 5.7 Functions of three posit value arguments */
+posit8_t p8_fmm(posit8_t a, posit8_t b, posit8_t c);
+
+/* 5.8 Functions of one posit value argument and one integer argument */
+posit8_t p8_compoundn(posit8_t x, long long n);
+posit8_t p8_rootn(posit8_t x, long long n);
+
+/* 5.11 Functions involving quire value arguments */
+quire8_t p8_ptoq(posit8_t a);
+quire8_t p8_qneg(quire8_t q);
+quire8_t p8_qabs(quire8_t q);
+quire8_t p8_qadd(quire8_t q, posit8_t a);
+quire8_t p8_qsub(quire8_t q, posit8_t a);
+quire8_t p8_qaddq(quire8_t q, quire8_t t);
+quire8_t p8_qsubq(quire8_t q, quire8_t t);
+quire8_t p8_qmuladd(quire8_t q, posit8_t a, posit8_t b);
+quire8_t p8_qmulsub(quire8_t q, posit8_t a, posit8_t b);
+posit8_t p8_qtop(quire8_t q);
+
+/* 6.1 Conversions between precisions.  Widening (p8_to_p16, p8_to_p32)
+   is exact: it appends zero bits.  Narrowing (p16_to_p8, p32_to_p8)
+   rounds per Section 4.1.  The _from_ names are the same conversions,
+   named for the result type.  */
+posit16_t p8_to_p16(posit8_t a);
+posit32_t p8_to_p32(posit8_t a);
+posit8_t p16_to_p8(posit16_t a);
+posit8_t p32_to_p8(posit32_t a);
+posit16_t p16_from_p8(posit8_t a);
+posit32_t p32_from_p8(posit8_t a);
+posit8_t p8_from_p16(posit16_t a);
+posit8_t p8_from_p32(posit32_t a);
+
+/* 6.3 Conversion to/from string.  Same conventions and syntax as
+   p16_to_str and p16_from_str.  No posit8 needs more than 2 significant
+   digits, and a buffer of POSIT8_STR_MAX bytes always holds the full
+   string (at most 7 characters plus the NUL, as in "-0.0015" and
+   "-300000").  */
+#define POSIT8_STR_MAX 8
+
+int p8_to_str(char *s, size_t size, posit8_t a);
+posit8_t p8_from_str(const char *s, bool *valid);
+
+/* 6.4 Conversion to/from integer formats.  Same rules as for posit16.
+   Every integer up to pIntMax = 16 is a posit8; larger integers round per
+   Section 4.1, so p8_from_i32(17) is 16.  */
+int8_t p8_to_i8(posit8_t a);
+int16_t p8_to_i16(posit8_t a);
+int32_t p8_to_i32(posit8_t a);
+int64_t p8_to_i64(posit8_t a);
+uint8_t p8_to_u8(posit8_t a);
+uint16_t p8_to_u16(posit8_t a);
+uint32_t p8_to_u32(posit8_t a);
+uint64_t p8_to_u64(posit8_t a);
+
+posit8_t p8_from_i8(int8_t x);
+posit8_t p8_from_i16(int16_t x);
+posit8_t p8_from_i32(int32_t x);
+posit8_t p8_from_i64(int64_t x);
+posit8_t p8_from_u8(uint8_t x);
+posit8_t p8_from_u16(uint16_t x);
+posit8_t p8_from_u32(uint32_t x);
+posit8_t p8_from_u64(uint64_t x);
+
+/* Conversions between posit8 and IEEE 754 float, double and long double
+   (Section 6.5).  Every posit8 value is exactly representable in all
+   three, so the to_ conversions never round; the from_ conversions round
+   per Section 4.1.  Same special values as for posit16.  */
+float p8_to_float(posit8_t a);
+double p8_to_double(posit8_t a);
+posit8_t p8_from_float(float x);
+posit8_t p8_from_double(double x);
+long double p8_to_long_double(posit8_t a);
+posit8_t p8_from_long_double(long double x);
+
 #endif

@@ -6,16 +6,18 @@ LIB      = libposit.a
 OBJS     = posit.o
 TEST_BIN = test/test_posit
 TEST32_BIN = test/test_posit32
+TEST8_BIN = test/test_posit8
 
-.PHONY: all test test16 test32 test-exhaustive check-elementary \
-        gen-elementary check-elementary32 gen-elementary32 clean
+.PHONY: all test test8 test16 test32 test-exhaustive check-elementary \
+        gen-elementary check-elementary32 gen-elementary32 gen-elementary8 \
+        clean
 
 all: $(LIB)
 
 $(LIB): $(OBJS)
 	$(AR) rcs $@ $^
 
-posit.o: posit.c posit.h posit16_elementary.inc
+posit.o: posit.c posit.h posit16_elementary.inc posit8_elementary.inc
 	$(CC) $(CFLAGS) -c -o $@ posit.c
 
 $(TEST_BIN): test/test_posit.c test/elementary_expected.inc \
@@ -26,7 +28,13 @@ $(TEST32_BIN): test/test_posit32.c test/elementary32_expected.inc \
               test/elementary32_inputs.inc $(LIB) posit.h
 	$(CC) $(CFLAGS) -I. -o $@ test/test_posit32.c $(LIB) -lm
 
-test: test16 test32
+$(TEST8_BIN): test/test_posit8.c test/elementary8_expected.inc $(LIB) posit.h
+	$(CC) $(CFLAGS) -I. -o $@ test/test_posit8.c $(LIB) -lm
+
+test: test8 test16 test32
+
+test8: $(TEST8_BIN)
+	./$(TEST8_BIN)
 
 test16: $(TEST_BIN)
 	./$(TEST_BIN)
@@ -63,5 +71,10 @@ check-elementary32: $(TEST32_BIN)
 gen-elementary32:
 	python3 tools/gen_elementary32.py --generate
 
+# Regenerates posit8_elementary.inc and test/elementary8_expected.inc from
+# MPFR results for every posit8 input (needs Python 3 and gmpy2; seconds).
+gen-elementary8:
+	python3 tools/gen_elementary8.py
+
 clean:
-	rm -f $(OBJS) $(LIB) $(TEST_BIN) $(TEST32_BIN)
+	rm -f $(OBJS) $(LIB) $(TEST_BIN) $(TEST32_BIN) $(TEST8_BIN)
